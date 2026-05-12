@@ -1,0 +1,37 @@
+# Environment & secrets
+.env
+*.env
+
+# Database (binary, too large, regenerable)
+marketwatcher.db
+*.db
+*.sqlite3
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+
+# Data & reports (historical snapshots — large, regenerable from a run)
+data/
+reports/
+tools/captured_sessions/
+tools/fuzz_results/
+tools/generated_fetchers.py
+
+# Caches
+data/google_trends_cache.json
+data/zillow_cache.csv
+
+# Backups (pre-git snapshots — kept for reference but not tracked)
+_backups/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Claude Code project settings (local only)
+.claude/

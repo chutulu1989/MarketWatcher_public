@@ -1,0 +1,11 @@
+pandas
+python-dotenv
+fredapi
+yfinance
+quandl
+requests
+pyyaml
+vaderSentiment
+feedparser
+pypdf
+websockets

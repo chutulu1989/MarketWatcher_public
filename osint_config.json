@@ -1,0 +1,75 @@
+{
+  "google_trends": {
+    "enabled": true,
+    "cache_hours": 4,
+    "terms": [
+      {
+        "term": "bank run",
+        "red_z": 2.0,
+        "amber_z": 1.5,
+        "enabled": true
+      },
+      {
+        "term": "margin call",
+        "red_z": 2.0,
+        "amber_z": 1.5,
+        "enabled": true
+      },
+      {
+        "term": "recession",
+        "red_z": 2.0,
+        "amber_z": 1.5,
+        "enabled": true
+      },
+      {
+        "term": "unemployment benefits",
+        "red_z": 1.8,
+        "amber_z": 1.2,
+        "enabled": true
+      },
+      {
+        "term": "mortgage rates",
+        "red_z": 2.0,
+        "amber_z": 1.5,
+        "enabled": true
+      },
+      {
+        "term": "gamestop",
+        "red_z": 2.0,
+        "amber_z": 1.5,
+        "enabled": true
+      }
+    ]
+  },
+  "sources": {
+    "bdry_bdi": {
+      "enabled": true,
+      "label": "Baltic Dry Index (BDRY proxy)"
+    },
+    "cushing_eia": {
+      "enabled": true,
+      "label": "Cushing Crude Inventory",
+      "api_key": ""
+    },
+    "withholding": {
+      "enabled": true,
+      "label": "DTS Withholding Taxes"
+    },
+    "cfpb": {
+      "enabled": true,
+      "label": "CFPB Bank Complaints"
+    },
+    "btc_funding": {
+      "enabled": true,
+      "label": "BTC Perp Funding Rate"
+    },
+    "zillow": {
+      "enabled": true,
+      "label": "Zillow Rent vs CPI Shelter"
+    },
+    "edgar_gc": {
+      "enabled": true,
+      "label": "EDGAR Going Concern Count"
+    }
+  }
+}
