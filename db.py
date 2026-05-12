@@ -25,10 +25,16 @@ DB_PATH = str(Path(_ROOT) / "marketwatcher.db")
 _today = dt.date.today   # callable alias — fresh date on every call
 
 # ---------- Signal ----------
+_VALID_LEVELS = frozenset({"GREEN", "AMBER", "RED", "N/A"})
+
 @dataclass
 class Signal:
     level:  str    # "GREEN" | "AMBER" | "RED" | "N/A"
     detail: str
+
+    def __post_init__(self) -> None:
+        if self.level not in _VALID_LEVELS:
+            raise ValueError(f"Signal.level must be one of {_VALID_LEVELS}, got {self.level!r}")
 
 _LEVEL_RANK: Dict[str, int] = {"GREEN": 1, "AMBER": 2, "RED": 3, "N/A": 0}
 
@@ -86,7 +92,10 @@ def _z_score(val: float, history: List[float]) -> Optional[float]:
         sd = _stdev(history)
     except Exception:
         return None
-    return (val - mu) / sd if sd != 0 else 0.0
+    if sd < 1e-6:
+        return 0.0
+    z = (val - mu) / sd
+    return max(-30.0, min(30.0, z))
 
 # ---------- Database ----------
 def db_connect() -> sqlite3.Connection:
@@ -210,14 +219,24 @@ def db_finalize(con: sqlite3.Connection, run_id: int) -> None:
     except Exception as e:
         print(f"❌ Database commit error: {e}")
 
+_API_KEY_PAT = re.compile(r"([a-f0-9]{32,}|[A-Za-z0-9_\-]{20,})")
+
+def _scrub_secrets(msg: str) -> str:
+    """Replace embedded API keys / tokens in error messages with [REDACTED]."""
+    env_vals = {v for k, v in os.environ.items() if "KEY" in k or "TOKEN" in k or "SECRET" in k if len(v) >= 16}
+    for val in env_vals:
+        msg = msg.replace(val, "[REDACTED]")
+    return msg
+
 def _log_fetch_error(source: str, exc: Exception) -> None:
     """Record a fetch failure to fetch_errors + source_reliability. Never raises."""
     try:
         now = dt.datetime.now(dt.timezone.utc).isoformat()
+        msg = _scrub_secrets(str(exc))[:500]
         with db_connect() as _con:
             _con.execute(
                 "INSERT INTO fetch_errors (source, error_msg) VALUES (?,?)",
-                (source, str(exc)[:500]),
+                (source, msg),
             )
             _con.execute(
                 "INSERT INTO source_reliability (source, fetch_fail, last_fail_at) VALUES (?,1,?) "

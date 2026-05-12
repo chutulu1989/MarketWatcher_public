@@ -93,11 +93,17 @@ class TestScoreRrp:
     def test_red_both_conditions(self):
         assert _is_red(score_rrp(20e9, 8))       # total < $25B AND counterparties ≤ 10
 
-    def test_amber_low_total(self):
-        assert _is_amber(score_rrp(50e9, 20))    # total < $75B, counterparties fine
+    def test_amber_both_conditions_met(self):
+        # AND logic: total < $75B *and* counterparties ≤ 15
+        assert _is_amber(score_rrp(50e9, 12))
 
-    def test_amber_low_counterparties(self):
-        assert _is_amber(score_rrp(100e9, 14))   # counterparties ≤ 15
+    def test_green_low_total_but_ok_counterparties(self):
+        # Low total alone is not enough — counterparties above threshold → GREEN
+        assert _is_green(score_rrp(50e9, 20))
+
+    def test_green_low_counterparties_but_ok_total(self):
+        # Low counterparties alone is not enough — total above threshold → GREEN
+        assert _is_green(score_rrp(100e9, 14))
 
     def test_green(self):
         sig = score_rrp(200e9, 25)   # total > $75B, counterparties > 15
@@ -749,12 +755,28 @@ class TestScoreFedwatch:
 
 # ── score_cot ─────────────────────────────────────────────────────────────────
 class TestScoreCot:
-    def test_red_extreme(self):
-        sig = score_cot("10Y_Treas", 100_000.0, 2.5)   # |z| ≥ 2.0
+    def test_red_10y_extreme_short(self):
+        # 10Y stress_dir=-1: extreme SHORT = bond vigilante → RED
+        sig = score_cot("10Y_Treas", -100_000.0, -2.5)
+        assert _is_red(sig)
+
+    def test_amber_10y_extreme_long(self):
+        # Extreme LONG on 10Y is counter-stress direction → AMBER (flight-to-quality crowded)
+        sig = score_cot("10Y_Treas", 100_000.0, 2.5)
+        assert _is_amber(sig)
+
+    def test_red_jpy_extreme_short(self):
+        # JPY stress_dir=-1: extreme SHORT = carry crowded → unwind risk → RED
+        sig = score_cot("JPY", -80_000.0, -2.1)
+        assert _is_red(sig)
+
+    def test_red_sp500_extreme_long(self):
+        # S&P stress_dir=+1: extreme LONG = leveraged complacency → RED
+        sig = score_cot("SP500", 200_000.0, 2.3)
         assert _is_red(sig)
 
     def test_amber_crowded(self):
-        sig = score_cot("JPY", -50_000.0, -1.2)         # |z| ≥ 1.0
+        sig = score_cot("JPY", -50_000.0, -1.2)   # |z| ≥ 1.0 → AMBER
         assert _is_amber(sig)
 
     def test_green(self):
@@ -1176,7 +1198,7 @@ class TestScoreCushing:
         assert _is_green(sig)
 
     def test_na_no_eia_key(self, monkeypatch):
-        import market_dashboard as md
-        monkeypatch.setattr(md, "EIA_API_KEY", "")
+        import fetchers as ft
+        monkeypatch.setattr(ft, "EIA_API_KEY", "")
         sig = score_cushing(None, None)
         assert _is_na(sig)

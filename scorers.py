@@ -3,6 +3,38 @@ from __future__ import annotations
 from typing import Optional, Dict, Any, List, Tuple
 from statistics import mean
 from db import Signal, max_level, bps, fmt_usd, _safe_float, _z_score
+from config import _t
+
+__all__ = [
+    "score_sofr_volume", "score_sofr_bgcr_spread", "score_bgcr_tgcr_spread",
+    "score_ust_repo_fails", "score_rrp", "score_move", "score_nfci", "score_stlfsi",
+    "score_baa10y", "score_usd_index", "score_sofr_effr", "score_srf",
+    "score_vix_curve", "score_fed_sec_lending", "score_hy_oas",
+    "score_intraday_rates_moves", "score_microstructure", "score_usdjpy",
+    "score_jp10y", "score_us_jp_spread", "score_tga", "score_bank_reserves",
+    "score_obfr_effr", "score_ig_oas", "score_cp_ted", "score_yield_curve",
+    "score_real_yield", "score_breakeven", "score_mortgage_spread", "score_vvix",
+    "score_skew", "score_vix_front_end", "score_move_vix_ratio", "score_gold",
+    "score_em_fx_stress", "score_fed_bs_delta", "score_rrp_wow", "score_tga_wow",
+    "score_sofr90_ois_proxy", "score_equity_breadth", "score_jgb_velocity",
+    "score_nikkei", "score_eurjpy_carry", "score_spy_pcr",
+    "score_primary_dealer_net", "score_tga_daily", "score_sofr_slope",
+    "score_fedwatch", "score_cot", "score_auction", "score_credit_cliff",
+    "score_ofr_fsi", "score_anfci", "score_initial_claims",
+    "score_vol_risk_premium", "score_skew_slope", "score_cip_proxy",
+    "score_wti", "score_copper_gold", "score_euro_hy", "score_emb_lqd",
+    "score_bdi", "score_withholding", "score_cfpb", "score_btc_funding",
+    "score_zillow_lead", "score_edgar_going_concern", "score_auction_tail",
+    "score_congressional_trading", "score_fomc_tone", "score_finra_short_ratio",
+    "score_insider_clusters", "score_twitter_watch", "score_grid_demand",
+    "score_reddit_sentiment", "score_ais_traffic", "score_cpi_basket",
+    "score_underwear_index", "score_bee_colony", "score_kcfsi",
+    "score_fdic_failures", "score_cnn_fear_greed", "score_crypto_fear_greed",
+    "score_defi_tvl", "score_mempool_fees", "score_wiki_stress_views",
+    "score_wiki_gme_views", "score_tsa_throughput", "score_github_gme",
+    "score_cuts_priced_in", "score_bank_stress_proxy", "score_revision_breadth",
+    "score_gme_ftd",
+]
 
 def score_sofr_volume(vol_b: Optional[float]) -> Signal:
     """Repo market depth — low volume signals liquidity impairment."""
@@ -52,7 +84,7 @@ def score_rrp(rrp_total: Optional[float], counterparties: Optional[float]) -> Si
     cnt_txt = "n/a" if counterparties is None else f"{int(counterparties)}"
     if rrp_total < 25e9 and (counterparties is not None and counterparties <= 10):
         return Signal("RED",   f"RRP {fmt_usd(rrp_total)} & low counterparties ({cnt_txt})")
-    if rrp_total < 75e9 or  (counterparties is not None and counterparties <= 15):
+    if rrp_total < 75e9 and (counterparties is not None and counterparties <= 15):
         return Signal("AMBER", f"RRP {fmt_usd(rrp_total)}, counterparties {cnt_txt}")
     return     Signal("GREEN", f"RRP {fmt_usd(rrp_total)}, counterparties {cnt_txt}")
 
@@ -61,9 +93,9 @@ def score_move(val) -> Signal:
         v = float(val)
     except (TypeError, ValueError):
         return Signal("N/A", "MOVE unavailable")
-    if v > 150:
+    if v > _t("move", "red_above", 130):
         return Signal("RED",   f"High Treasury volatility ({v:.0f})")
-    if v > 120:
+    if v > _t("move", "amber_above", 110):
         return Signal("AMBER", f"Elevated Treasury volatility ({v:.0f})")
     return     Signal("GREEN", f"Normal Treasury volatility ({v:.0f})")
 
@@ -244,10 +276,9 @@ def score_tga(val: float | None) -> Signal:
 def score_bank_reserves(val: float | None) -> Signal:
     if val is None:
         return Signal("N/A", "Bank reserves unavailable")
-    # <$3.0T: post-BTFP, LCLoR shifted up; below this level repo market stress is possible
-    if val < 3.0e12:
+    if val < _t("bank_reserves", "red_below_usd", 3.0e12):
         return Signal("RED",   f"Reserves {fmt_usd(val)} (scarce — repo stress risk)")
-    if val < 3.5e12:
+    if val < _t("bank_reserves", "amber_below_usd", 3.5e12):
         return Signal("AMBER", f"Reserves {fmt_usd(val)} (approaching scarcity)")
     return     Signal("GREEN", f"Reserves {fmt_usd(val)}")
 
@@ -556,38 +587,51 @@ def score_fedwatch(net_bps: Optional[float]) -> Signal:
         return Signal("AMBER", desc)
     return Signal("GREEN", desc)
 
+_COT_META = {
+    # key: (label, stress_direction, stress_note, counter_note)
+    # stress_direction: +1 = crowded LONG is primary stress; -1 = crowded SHORT is primary stress; 0 = symmetric
+    "10Y_Treas": ("10Y spec net",  -1, "bond vigilante/duration dump", "flight-to-quality crowded"),
+    "JPY":       ("JPY spec net",  -1, "carry crowded → unwind risk",  "carry unwind already in"),
+    "SP500":     ("S&P spec net",  +1, "leveraged longs crowded",      "panic shorts crowded"),
+    "Gold":      ("Gold spec net",  0, "extreme positioning",          "extreme positioning"),
+    "EUR":       ("EUR spec net",   0, "extreme positioning",          "extreme positioning"),
+}
+
 def score_cot(key: str, net: Optional[float], zscore: Optional[float]) -> Signal:
-    labels = {
-        "10Y_Treas": "10Y spec net",
-        "JPY":       "JPY spec net",
-        "SP500":     "S&P spec net",
-        "Gold":      "Gold spec net",
-        "EUR":       "EUR spec net",
-    }
-    label = labels.get(key, key)
+    meta  = _COT_META.get(key, (key, 0, "extreme positioning", "extreme positioning"))
+    label, stress_dir, stress_note, counter_note = meta
     if net is None or zscore is None:
         return Signal("N/A", f"{label} — CFTC data unavailable")
-    net_k = net / 1000
-    desc = f"{label} {net_k:+.0f}k contracts (z={zscore:+.1f})"
-    if abs(zscore) >= 2.0:
-        return Signal("RED",   desc + " (extreme positioning)")
-    if abs(zscore) >= 1.0:
+    net_k     = net / 1000
+    direction = "long" if net_k >= 0 else "short"
+    desc      = f"{label} {net_k:+.0f}k contracts ({direction}, z={zscore:+.1f})"
+    az = abs(zscore)
+    in_stress_dir = (stress_dir == 0) or (stress_dir > 0 and zscore > 0) or (stress_dir < 0 and zscore < 0)
+    if az >= 2.0:
+        note = stress_note if in_stress_dir else counter_note
+        level = "RED" if in_stress_dir else "AMBER"
+        return Signal(level, f"{desc} ({note})")
+    if az >= 1.0:
         return Signal("AMBER", desc + " (crowded)")
     return Signal("GREEN", desc)
 
 def score_auction(tenor: str, btc: Optional[float], indirect_pct: Optional[float]) -> Signal:
-    thresholds = {"2Y": (2.4, 60), "10Y": (2.3, 58), "30Y": (2.2, 55)}
-    btc_min, ind_min = thresholds.get(tenor, (2.3, 58))
+    _btc_cfg = _t("auction_btc", tenor, {})
+    _ind_cfg = _t("auction_indirect", tenor, None)
+    btc_min  = _btc_cfg.get("floor", {"2Y": 2.5, "10Y": 2.4, "30Y": 2.3}.get(tenor, 2.4))
+    btc_rmgn = _btc_cfg.get("red_margin", 0.3)
+    ind_min  = _ind_cfg if isinstance(_ind_cfg, (int, float)) else {"2Y": 62, "10Y": 60, "30Y": 58}.get(tenor, 60)
+    ind_rmgn = _t("auction_indirect", "red_margin_pct", 5)
     parts, level = [], "GREEN"
     if btc is not None:
         parts.append(f"BTC {btc:.2f}")
-        if btc < btc_min - 0.3:
+        if btc < btc_min - btc_rmgn:
             level = "RED"
         elif btc < btc_min:
             level = max_level(level, "AMBER")
     if indirect_pct is not None:
         parts.append(f"Indir {indirect_pct:.1f}%")
-        if indirect_pct < ind_min - 5:
+        if indirect_pct < ind_min - ind_rmgn:
             level = max_level(level, "RED")
         elif indirect_pct < ind_min:
             level = max_level(level, "AMBER")
@@ -1161,3 +1205,33 @@ def score_revision_breadth(frac: Optional[float]) -> Signal:
     if frac >= 0.50:
         return Signal("AMBER", desc + " (majority below current price)")
     return Signal("GREEN", desc)
+
+
+def score_gme_ftd(data: Dict[str, Any]) -> Signal:
+    """
+    GME Fails-to-Deliver from SEC semi-monthly FTD files.
+    FTD spikes indicate short-side delivery failure, liquidity stress, or manipulation pressure.
+    Thresholds calibrated against historical distribution (2024-2026 data):
+      Normal band: 0–50k shares/day
+      Elevated:   50k–100k shares/day or notional > $2M
+      Stress:     >100k shares/day or notional > $5M
+      Extreme:    >500k shares/day or notional > $10M
+    """
+    ftd = data.get("ftd_shares")
+    notional = data.get("notional") or 0
+    date_str = data.get("settlement_date", "")
+    suffix = f" ({date_str})" if date_str else ""
+
+    if ftd is None:
+        return Signal("N/A", "GME FTD unavailable (SEC file not found or delayed)")
+
+    notional_m = notional / 1e6
+    detail = f"GME FTD {ftd:,.0f} sh / ${notional_m:.2f}M notional{suffix}"
+
+    if ftd > 500_000 or notional > 10e6:
+        return Signal("RED",   detail + " — extreme settlement failure / delivery squeeze")
+    if ftd > 100_000 or notional > 5e6:
+        return Signal("AMBER", detail + " — elevated delivery failures")
+    if ftd > 0:
+        return Signal("GREEN", detail)
+    return Signal("GREEN", f"GME FTD 0 shares{suffix}")

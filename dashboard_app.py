@@ -201,6 +201,7 @@ CATEGORIES = {
         "Bee colony loss (USDA NASS)",
         "Wiki stress article views WoW%",
         "Wiki GME views WoW%",
+        "GME FTD daily",
     ],
     "INSIDER / FLOW": [
         "Congressional trading clusters",
@@ -222,16 +223,16 @@ CATEGORY_WEIGHTS: dict = {
     "FUNDING PLUMBING":    3.0,
     "CREDIT / SPREADS":    3.0,
     "RATES / YIELD CURVE": 2.0,
-    "VOLATILITY / TAIL":   2.0,
+    "VOLATILITY / TAIL":   3.5,
     "JPY / CARRY":         1.5,
     "MACRO INDICES":       1.5,
     "CFTC COT":            1.0,
     "TSY INTERNALS":       1.0,
     "FED / LIQUIDITY":     1.0,
     "EQUITY BREADTH":      1.0,
-    "COMMODITIES":         0.5,
+    "COMMODITIES":         1.5,
     "ADVANCED":            1.0,
-    "OSINT / ALT DATA":    0.5,
+    "OSINT / ALT DATA":    0.3,
     "INSIDER / FLOW":      1.5,
 }
 

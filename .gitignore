@@ -16,6 +16,7 @@ __pycache__/
 # Data & reports (historical snapshots — large, regenerable from a run)
 data/
 reports/
+logs/
 tools/captured_sessions/
 tools/fuzz_results/
 tools/generated_fetchers.py
@@ -23,6 +24,10 @@ tools/generated_fetchers.py
 # Caches
 data/google_trends_cache.json
 data/zillow_cache.csv
+
+# Runtime state (lock file + structured run log heartbeat)
+.run.lock
+.last_run.json
 
 # Backups (pre-git snapshots — kept for reference but not tracked)
 _backups/

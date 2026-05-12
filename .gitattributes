@@ -1,0 +1,12 @@
+# Normalize line endings: LF in repo, OS-native on checkout
+* text=auto
+
+# Force LF for shell scripts regardless of OS
+*.sh text eol=lf
+*.bash text eol=lf
+
+# Binary files — never touch line endings
+*.db binary
+*.pyc binary
+*.png binary
+*.jpg binary

@@ -8,10 +8,12 @@ Scoring:        scorers.py
 DB / utilities: db.py
 """
 from __future__ import annotations
-import os, sys
+import os, sys, datetime as dt
+from pathlib import Path
 import pandas as pd
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
 
+from typing import Dict, Tuple
 from db import (
     DB_PATH, Signal, max_level, _today,
     bps, fmt_usd, last_value, last_two_values,
@@ -180,10 +182,29 @@ METRIC_META: Dict[str, Tuple[str, str]] = {
     "Financial news sentiment (RSS)":        ("RSS/NLP",  "compound"),
     # Kali-2C — EDGAR entity surge
     "EDGAR going-concern entity surge":      ("EDGAR",    "entities"),
+    # GME FTD — SEC semi-monthly fails-to-deliver
+    "GME FTD daily":                         ("SEC",      "shares"),
 }
 
+# ---------- Run lock ----------
+_LOCK_PATH = Path(os.path.dirname(os.path.abspath(__file__))) / ".run.lock"
+
+def _acquire_lock() -> bool:
+    if _LOCK_PATH.exists():
+        age = dt.datetime.now() - dt.datetime.fromtimestamp(_LOCK_PATH.stat().st_mtime)
+        if age.total_seconds() < 3600:
+            print(f"[WARN] Another run appears active (lock age {age.seconds}s). Aborting.")
+            return False
+        _LOCK_PATH.unlink(missing_ok=True)
+    _LOCK_PATH.write_text(str(os.getpid()))
+    return True
+
+def _release_lock() -> None:
+    _LOCK_PATH.unlink(missing_ok=True)
+
 # ---------- Main ----------
-def main() -> None:
+def _run() -> None:
+    _t0 = dt.datetime.now(dt.timezone.utc)
     rows = []
 
     # RRP
@@ -607,6 +628,9 @@ def main() -> None:
     sig = score_github_gme(get_github_gme_commits())
     rows.append(["GitHub GME commits (30d)", sig.level, sig.detail])
 
+    sig = score_gme_ftd(get_gme_ftd())
+    rows.append(["GME FTD daily", sig.level, sig.detail])
+
     # === Phase 3A: Cuts priced in ===
     sig = score_cuts_priced_in(get_cuts_priced_in())
     rows.append(["Cuts priced in (3M)", sig.level, sig.detail])
@@ -645,6 +669,9 @@ def main() -> None:
                 source=src, unit=unit,
             )
         db_finalize(con, run_id)
+    except Exception:
+        con.rollback()
+        raise
     finally:
         con.close()
 
@@ -672,6 +699,39 @@ def main() -> None:
     print(f"Saved: {md_path}")
     print()
     print("\n".join(md))
+
+    # ---------- Structured run log + heartbeat ----------
+    import json
+    _t1       = dt.datetime.now(dt.timezone.utc)
+    _duration = (_t1 - _t0).total_seconds()
+    _run_meta = {
+        "run_date":       _today().isoformat(),
+        "run_id":         run_id,
+        "metrics_total":  int(reds + ambers + greens + df[df["Signal"] == "N/A"].shape[0]),
+        "metrics_red":    int(reds),
+        "metrics_amber":  int(ambers),
+        "metrics_green":  int(greens),
+        "metrics_na":     int(df[df["Signal"] == "N/A"].shape[0]),
+        "completed_at":   _t1.isoformat(),
+        "duration_s":     round(_duration, 1),
+    }
+    _logs_dir = os.path.join(ROOT, "logs")
+    os.makedirs(_logs_dir, exist_ok=True)
+    _log_path = os.path.join(_logs_dir, f"{DATESTAMP}_run.json")
+    with open(_log_path, "w", encoding="utf-8") as _f:
+        json.dump(_run_meta, _f, indent=2)
+    _heartbeat = os.path.join(ROOT, ".last_run.json")
+    with open(_heartbeat, "w", encoding="utf-8") as _f:
+        json.dump(_run_meta, _f, indent=2)
+    print(f"Run log: {_log_path} ({_duration:.1f}s)")
+
+def main() -> None:
+    if not _acquire_lock():
+        sys.exit(1)
+    try:
+        _run()
+    finally:
+        _release_lock()
 
 if __name__ == "__main__":
     main()

@@ -94,6 +94,62 @@ fred = Fred(api_key=FRED_API_KEY) if FRED_API_KEY else None
 if QUANDL_API_KEY:
     ndl.ApiConfig.api_key = QUANDL_API_KEY  # type: ignore[assignment]
 
+__all__ = [
+    # ── Infrastructure (used by market_dashboard.py) ───────────────────────────
+    "ROOT", "DATA_DIR", "REPORT_DIR", "DATESTAMP",
+    # ── Data fetchers ──────────────────────────────────────────────────────────
+    "get_fred_value",
+    "get_move_index", "get_nfci", "get_stlfsi",
+    "get_baa10y_spread", "get_usd_index",
+    "get_rrp_total_and_counterparties",
+    "get_sofr_effr_spread_bps", "get_srf_usage_total",
+    "get_vix_futures_m1_m2", "get_fed_securities_lending",
+    "get_fed_securities_lending_ma30", "get_primary_dealer_net_ust",
+    "get_sofr_volume_b", "get_sofr_bgcr_tgcr", "get_ust_repo_fails",
+    "get_hy_oas", "get_intraday_moves_tlt_tnx", "get_microstructure_flags",
+    "get_jp10y", "get_usdjpy", "get_usdjpy_daily_pct",
+    "get_us10y_jp10y_spread_bps",
+    "get_tga_balance", "get_bank_reserves",
+    "get_obfr_effr_spread_bps", "get_ig_oas", "get_cp_ted_spread_bps",
+    "get_2s10s_bps", "get_3m10y_bps",
+    "get_10y_real_yield", "get_10y_breakeven", "get_mortgage_10y_spread_bps",
+    "get_vvix", "get_skew", "get_vix_front_end",
+    "get_gold", "get_em_fx_daily_pct",
+    "get_fed_bs_wow_delta", "get_rrp_wow_delta", "get_tga_wow_delta",
+    "get_sofr90_effr_spread_bps", "get_equity_breadth", "get_spy_pcr",
+    "get_jgb_10y_mom_bps", "get_nikkei_daily_pct", "get_eurjpy_daily_pct",
+    "get_tga_daily", "get_sofr_policy_slope_bps", "get_cme_fedwatch_net_cuts",
+    "get_cot_positioning", "get_treasury_auction_health",
+    "get_credit_cliff_metrics", "get_ofr_fsi", "get_anfci", "get_kcfsi",
+    "get_initial_claims", "get_vol_risk_premium", "get_skew_slope",
+    "get_cip_proxy_bps", "get_wti_weekly_pct",
+    "get_copper_gold_ratio", "get_copper_gold_1m_pct",
+    "get_euro_hy_oas", "get_emb_lqd_spread", "get_bdi", "get_bdi_1m_pct",
+    "get_cushing_inventory_mb", "get_cushing_wow_delta",
+    "get_withholding_tax_wow_pct",
+    "get_google_trends", "get_cfpb_wow_pct",
+    "get_btc_funding_rate_ann_bps", "get_zillow_rent_yoy",
+    "get_cpi_shelter_yoy", "get_edgar_going_concern",
+    "get_auction_tail_bps", "get_congressional_trading_clusters",
+    "get_fomc_nlp_score", "get_finra_short_ratio",
+    "get_insider_cluster_count", "get_twitter_watch_posts",
+    "get_eia_grid_demand", "get_reddit_sentiment", "get_ais_vessel_count",
+    "get_cpi_basket_yoy", "get_underwear_index",
+    "get_steam_players", "get_bee_colony_loss",
+    "get_fdic_failures_90d", "get_cnn_fear_greed", "get_crypto_fear_greed",
+    "get_defi_tvl_wow_pct", "get_mempool_fee_rate",
+    "get_stocktwits_gme_sentiment",
+    "get_wiki_stress_views_wow", "get_wiki_gme_views_wow",
+    "get_tsa_throughput_wow_pct", "get_github_gme_commits",
+    "get_gme_ftd", "get_cuts_priced_in", "get_bank_stress_proxy",
+    "get_earnings_revision_breadth", "get_financial_news_sentiment",
+    "get_edgar_auditor_surge",
+    # ── Impure scorers (state lives in this module) ────────────────────────────
+    "score_cushing", "score_google_trends", "score_steam_players",
+    "score_stocktwits_gme", "score_edgar_auditor_surge",
+    "score_financial_news_sentiment",
+]
+
 # ---------- HTTP session (shared across all fetchers) ----------
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry as _Retry
@@ -988,29 +1044,42 @@ _COT_CONTRACTS = {
 }
 
 
-def _fetch_cot_series(keyword: str, weeks: int = 52) -> List[float]:
+_COT_KW_PAT = re.compile(r"[^A-Za-z0-9 \-]")
+
+def _fetch_cot_series(keyword: str, weeks: int = 156) -> List[float]:
     """Net non-commercial (speculative) position history for a contract keyword."""
-    since = (_today() - dt.timedelta(weeks=weeks)).isoformat()
+    safe_kw = _COT_KW_PAT.sub("", keyword)[:64]
+    since   = (_today() - dt.timedelta(weeks=weeks)).isoformat()
+    nets    = []
+    offset  = 0
+    page    = 500
     try:
-        r = _session.get(
-            f"{CFTC_BASE}/6dca-aqww.json",
-            params={
-                "$where": f"report_date_as_yyyy_mm_dd > '{since}' AND upper(market_and_exchange_names) like upper('%{keyword}%')",
-                "$order": "report_date_as_yyyy_mm_dd ASC",
-                "$limit": "60",
-            },
-            timeout=HTTP_TIMEOUT,
-        )
-        if r.status_code != 200:
-            return []
-        nets = []
-        for row in r.json():
-            try:
-                lng = float(row.get("noncommercial_positions_long_all") or 0)
-                sht = float(row.get("noncommercial_positions_short_all") or 0)
-                nets.append(lng - sht)
-            except Exception:
-                continue
+        while True:
+            r = _session.get(
+                f"{CFTC_BASE}/6dca-aqww.json",
+                params={
+                    "$where":  f"report_date_as_yyyy_mm_dd > '{since}' AND upper(market_and_exchange_names) like upper('%{safe_kw}%')",
+                    "$order":  "report_date_as_yyyy_mm_dd ASC",
+                    "$limit":  str(page),
+                    "$offset": str(offset),
+                },
+                timeout=HTTP_TIMEOUT,
+            )
+            if r.status_code != 200:
+                break
+            batch = r.json()
+            if not batch:
+                break
+            for row in batch:
+                try:
+                    lng = float(row.get("noncomm_positions_long_all") or 0)
+                    sht = float(row.get("noncomm_positions_short_all") or 0)
+                    nets.append(lng - sht)
+                except Exception:
+                    continue
+            if len(batch) < page:
+                break
+            offset += page
         return nets
     except Exception as exc:
         _log_fetch_error(f"CFTC:COT:{keyword}", exc)
@@ -1512,8 +1581,8 @@ _GT_CACHE_TTL_HOURS = 4
 
 def _save_gt_cache(data: dict) -> None:
     try:
-        data["ts"] = dt.datetime.now(dt.timezone.utc).timestamp()
-        _GT_CACHE_PATH.write_text(json.dumps(data), encoding="utf-8")
+        payload = {**data, "ts": dt.datetime.now(dt.timezone.utc).timestamp()}
+        _GT_CACHE_PATH.write_text(json.dumps(payload), encoding="utf-8")
     except Exception:
         pass
 
@@ -1565,7 +1634,9 @@ def get_google_trends() -> Dict[str, Optional[float]]:
                 _log_fetch_error(f"GoogleTrends:{term}", exc)
     except Exception as exc:
         _log_fetch_error("GoogleTrends:pytrends_import_or_init", exc)
-    _save_gt_cache(out)
+    non_null = sum(1 for v in out.values() if v is not None)
+    if non_null >= len(active_terms) // 2:
+        _save_gt_cache(out)
     return out
 
 
@@ -2873,6 +2944,70 @@ def get_github_gme_commits() -> Optional[int]:
             _log_fetch_error(f"GitHub:GME_commits/{org}", exc)
             continue
     return 0   # org not found
+
+
+
+
+# ── GME FTD: SEC semi-monthly fails-to-deliver data ──────────────────────────
+def get_gme_ftd() -> Dict[str, Any]:
+    """Latest GME FTD from SEC FINRA semi-monthly zip files.
+    Publication lag is ~2 weeks; falls back across recent months automatically.
+    Returns: {"ftd_shares": int|None, "notional": float|None, "settlement_date": str}
+    """
+    import zipfile, io
+
+    today   = _today()
+    headers = {"User-Agent": "MarketWatcher/1.0 chutulu@gmail.com"}
+
+    # Candidate (year, month, half) tuples, newest first — look back ~2 months
+    candidates: List[Tuple[int, int, str]] = []
+    y, m = today.year, today.month
+    for _ in range(4):
+        candidates.append((y, m, "b"))
+        candidates.append((y, m, "a"))
+        m -= 1
+        if m == 0:
+            m, y = 12, y - 1
+
+    for yr, mo, half in candidates:
+        url = (f"https://www.sec.gov/files/data/fails-deliver-data/"
+               f"cnsfails{yr:04d}{mo:02d}{half}.zip")
+        try:
+            resp = _session.get(url, headers=headers, timeout=30)
+            if resp.status_code != 200:
+                continue
+            with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+                names = zf.namelist()
+                fname = next((n for n in names if n.lower().endswith(".txt")), names[0])
+                txt   = zf.read(fname).decode("latin-1")
+
+            gme_rows: List[List[str]] = []
+            for line in txt.splitlines():
+                parts = line.split("|")
+                if len(parts) >= 5 and parts[2].strip().upper() == "GME":
+                    gme_rows.append(parts)
+
+            if not gme_rows:
+                continue
+
+            gme_rows.sort(key=lambda p: p[0])
+            latest      = gme_rows[-1]
+            settle_date = latest[0].strip()
+            ftd_qty     = int(latest[3].strip())
+            try:
+                price = float(latest[5].strip()) if len(latest) > 5 else 0.0
+            except (ValueError, IndexError):
+                price = 0.0
+            notional = ftd_qty * price
+
+            _log_fetch_ok(f"SEC:FTD:{yr:04d}{mo:02d}{half}")
+            return {"ftd_shares": ftd_qty, "notional": notional, "settlement_date": settle_date}
+
+        except Exception as exc:
+            _log_fetch_error(f"SEC:FTD:{yr:04d}{mo:02d}{half}", exc)
+            continue
+
+    return {"ftd_shares": None, "notional": None, "settlement_date": ""}
 
 
 

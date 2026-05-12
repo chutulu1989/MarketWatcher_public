@@ -1,0 +1,443 @@
+# MarketWatcher — Threshold Registry
+# Single source of truth for all signal threshold values.
+# Keys must match the names used in config.py _t() calls.
+# Calibration notes explain WHY each value was chosen.
+# Bump calibrated_date when thresholds are reviewed.
+#
+# Unit conventions: bps (basis points), pct (%), usd (dollars), count (integer)
+# All "above" keys trigger if value > threshold; "below" triggers if value < threshold.
+
+# ── Repo / Funding Plumbing ───────────────────────────────────────────────────
+
+sofr_volume:
+  red_below_b: 2000
+  amber_below_b: 2500
+  calibrated: "2024-01"
+  rationale: "Pre-BTFP repo market depth ~$3T/day; below $2T = structural depth collapse"
+
+sofr_bgcr_spread:
+  red_above_bps: 10
+  amber_above_bps: 5
+  rationale: "Bilateral above tri-party >10 bps = dealers reluctant to lend bilaterally"
+
+bgcr_tgcr_spread:
+  red_above_bps: 5
+  amber_above_bps: 2
+  rationale: "GCF bilateral premium vs tri-party-only; normal <2 bps"
+
+ust_repo_fails:
+  red_above_usd: 300_000_000_000
+  amber_above_usd: 100_000_000_000
+  calibrated: "2024-06"
+  rationale: "NY Fed: normal <$100B/day; >$300B = settlement system stress"
+
+rrp:
+  red_below_total_usd: 25_000_000_000
+  red_max_counterparties: 10
+  amber_below_total_usd: 75_000_000_000
+  amber_max_counterparties: 15
+  rationale: "AND logic: both legs must trigger. Extremely low RRP with few dealers = cash shortage signal"
+
+bank_reserves:
+  red_below_usd: 3_000_000_000_000
+  amber_below_usd: 3_500_000_000_000
+  calibrated: "2026-05-12"
+  rationale: "LCLoR shifted up post-BTFP; ample-to-scarce transition historically ~$3T. Below this level, repo market stress has emerged in 2019 and 2023."
+
+sofr_effr_spread:
+  red_above_bps: 10
+  amber_above_bps: 5
+  rationale: "Normal <5 bps in ample-reserves regime; >10 = money market stress"
+
+sofr90_ois_proxy:
+  red_above_bps: 40
+  amber_above_bps: 20
+  rationale: "FRA-OIS equivalent for SOFR. >40 bps = forward funding stress"
+
+srf:
+  red_above_usd: 5_000_000_000
+  rationale: "Standing Repo Facility: any usage = AMBER (unusual); >$5B = systemic"
+
+obfr_effr_spread:
+  red_above_bps: 10
+  amber_above_bps: 5
+  rationale: "OBFR includes Eurodollar and fed funds; widening = offshore dollar stress"
+
+sofr_slope:
+  red_below_bps: -75
+  amber_below_bps: -25
+  amber_above_bps: 25
+  rationale: "SOFR 180d-EFFR; -75 = ~3 emergency cuts priced within 6 months"
+
+sofr_bgcr_spread:
+  red_above_bps: 10
+  amber_above_bps: 5
+
+primary_dealer_net:
+  red_below_mm: -200_000
+  amber_below_mm: -100_000
+  rationale: "Primary dealers short >$200B UST = duration offloaded to street, fragility risk"
+
+# ── Rates / Yield Curve ───────────────────────────────────────────────────────
+
+move:
+  red_above: 130
+  amber_above: 110
+  calibrated: "2026-05-12"
+  rationale: "Post-QT baseline 95-115. MOVE hit 120 in mild stress (Oct 2023), 130+ in severe (Mar 2020, Mar 2023). Old threshold 150/120 was 2015-vintage and rendered this metric nearly always GREEN."
+
+jp10y:
+  red_above_pct: 2.50
+  amber_high_pct: 2.00
+  amber_low_pct: 1.50
+  calibrated: "2026-04"
+  rationale: "Parabolic selloff to 2.525% in April 2026 = multi-decade high. BOJ YCC abandoned but intervention capacity constrained. Above 2.5% = trapped central bank."
+
+jgb_velocity:
+  red_above_bps_mom: 30
+  amber_above_bps_mom: 15
+  amber_below_bps_mom: -30
+  rationale: "Acceleration of JGB selloff, not level. +30 bps/month = parabola. Sharp rally = emergency BOJ buying."
+
+yield_curve:
+  red_below_bps: -50
+  amber_flat_above_bps: 30
+  rationale: "2s10s < -50 = deeply inverted; <30 bps = flat/uninverting stress"
+
+real_yield:
+  red_above_pct: 3.0
+  amber_above_pct: 2.5
+  rationale: "TIPS 10Y real yield >3% = very restrictive financial conditions historically associated with credit stress"
+
+breakeven:
+  red_above_pct: 3.0
+  amber_high_pct: 2.75
+  amber_low_pct: 1.5
+  rationale: "Anchored 2-2.5% is healthy. >3% = de-anchoring risk. <1.5% = deflation fear."
+
+mortgage_spread:
+  red_above_bps: 250
+  amber_above_bps: 200
+  rationale: "Mtg-UST spread >250 bps = MBS convexity hedging stress (seen in 2022-2023 rate shock)"
+
+us_jp_spread:
+  amber_below_bps: 150
+  rationale: "US10Y-JP10Y tightening drives JPY appreciation; <150 bps = carry unwind pressure"
+
+# ── Volatility / Tail ─────────────────────────────────────────────────────────
+
+vvix:
+  red_above: 130
+  amber_above: 110
+  rationale: "VIX of VIX. >130 = panic-of-panic regime; normal 80-100"
+
+skew:
+  red_above: 165
+  amber_above: 145
+  rationale: "CBOE SKEW >165 = extreme tail hedging (3-sigma OTM puts bid). Normal 130-145."
+
+move_vix_ratio:
+  red_high: 8.0
+  amber_high: 6.0
+  red_low: 2.0
+  amber_low: 3.0
+  rationale: "MOVE/VIX >8 = rates driving systemic stress (not equity-led). <2 = pure equity panic without Treasury stress."
+
+vix_front_end:
+  vix1d_multiplier: 1.1
+  vix9d_pct_of_spot: 0.92
+  rationale: "Front-end inversion (VIX1D > VIX spot) = stress event starting, not just priced"
+
+vol_risk_premium:
+  red_below: 1.0
+  amber_above: 2.0
+  red_above: 3.0
+  rationale: "VIX/30D realized vol. <1 = VIX unusually cheap (complacency or crash aftermath). >3 = VIX very expensive (tail demand extreme)."
+
+skew_slope:
+  red_above: 15
+  amber_above: 8
+  rationale: "25D-75D skew slope > 15 = extreme downside bid"
+
+# ── Credit / Spreads ──────────────────────────────────────────────────────────
+
+hy_oas:
+  red_above_pct: 6.0
+  amber_above_pct: 5.0
+  rationale: "US HY OAS. Stress regimes: 2020 (>10%), 2022 (>6%), normal <4%"
+
+ig_oas:
+  red_above_pct: 2.0
+  amber_above_pct: 1.5
+  rationale: "US IG OAS. >2% = credit market distress. Normal 1.0-1.3%."
+
+baa_10y:
+  red_above_bps: 250
+  amber_above_bps: 150
+  rationale: "Moody's Baa minus 10Y UST. >250 = credit stress. >150 = caution."
+
+cp_ted:
+  red_above_bps: 50
+  amber_above_bps: 20
+  rationale: "Commercial paper vs T-bill spread. >50 bps = non-bank funding seizure (GFC was 450 bps)"
+
+euro_hy:
+  red_above_pct: 6.0
+  amber_above_pct: 4.5
+  rationale: "EUR HY OAS. Wider than US HY in Euro sovereign stress events."
+
+bbb_oas:
+  red_above_pct: 2.5
+  amber_above_pct: 1.8
+  rationale: "BBB OAS >2.5% = fallen-angel cliff risk. Many BBB issuers get downgraded to HY in stress."
+
+ccc_bb_ratio:
+  red_above: 5.0
+  amber_above: 3.5
+  rationale: "CCC/BB OAS ratio >5x = cliff risk (low-quality credit bifurcation)"
+
+ci_tightening:
+  red_above_pct: 60
+  amber_above_pct: 40
+  rationale: "Fed Senior Loan Officer Survey: % net tightening C&I standards. >60% = credit crunch."
+
+emb_lqd:
+  red_below_pct: -5
+  amber_below_pct: -2
+  rationale: "EMB minus LQD 1M return. Divergence = EM risk-off / dollar squeeze"
+
+# ── Fed / Liquidity ───────────────────────────────────────────────────────────
+
+fed_bs_delta:
+  red_below_usd: -200_000_000_000
+  amber_below_usd: -50_000_000_000
+  amber_above_usd: 100_000_000_000
+  rationale: "WoW Fed balance sheet change. <-$200B = aggressive QT; >+$100B = emergency injection."
+
+rrp_wow:
+  red_below_usd: -200_000_000_000
+  amber_below_usd: -100_000_000_000
+  rationale: "RRP weekly drain. Rapid drainage = cash leaving money market system."
+
+tga:
+  amber_below_usd: 100_000_000_000
+  amber_above_usd: 800_000_000_000
+  rationale: "Very low = debt ceiling or pre-refunding stress. Very high = reserve drain risk as Treasury rebuilds."
+
+tga_wow:
+  amber_above_usd: 100_000_000_000
+  amber_below_usd: -100_000_000_000
+  rationale: "+$100B/wk = reserves draining fast (reserve pressure). -$100B/wk = Treasury spending hard."
+
+fedwatch:
+  red_below_bps: -75
+  amber_below_bps: -25
+  rationale: "Probability-weighted net rate change for next 3 meetings. -75 bps = ~3 panic cuts priced"
+
+# ── JPY / Carry ───────────────────────────────────────────────────────────────
+
+usdjpy:
+  red_above_spot: 160
+  amber_above_spot: 155
+  red_below_spot: 140
+  amber_below_spot: 148
+  red_daily_pct: -2.0
+  amber_daily_pct: -1.0
+  calibrated: "2026-04"
+  rationale: "BOJ intervened at ~152 and ~160 in 2024-2025. Carry unwind triggers: <140 = severe, <148 = warning zone."
+
+nikkei:
+  red_below_pct: -3.0
+  amber_below_pct: -1.5
+  amber_above_pct: 2.0
+  rationale: "Nikkei daily. Sharp fall = carry unwind / yen surge; sharp rally = yen weakening driving levered returns."
+
+eurjpy_carry:
+  red_below_pct: -1.5
+  amber_below_pct: -0.7
+  amber_above_pct: 1.0
+  rationale: "EUR/JPY daily. Yen strengthening vs both USD and EUR = systemic carry unwind, not USD-specific."
+
+cip_proxy:
+  red_below_bps: -30
+  amber_below_bps: -10
+  amber_above_bps: 30
+  rationale: "Covered interest parity deviation from USD/JPY FX swap. <-30 bps = offshore dollar shortage."
+
+# ── Macro Indices ─────────────────────────────────────────────────────────────
+
+nfci:
+  red_above: 0.5
+  amber_above: 0.0
+  rationale: "Chicago Fed NFCI. >0 = tighter than average; >0.5 = financial stress"
+
+stlfsi:
+  red_above: 1.0
+  amber_above: 0.0
+  rationale: "St. Louis Fed Financial Stress Index. >1.0 = significant stress"
+
+ofr_fsi:
+  red_above: 1.0
+  amber_above: 0.0
+  rationale: "OFR Financial Stress Index (5-component). >1 = systemic stress"
+
+anfci:
+  red_above: 0.5
+  amber_above: 0.0
+  rationale: "Adjusted NFCI (removes macro effect). >0.5 = purely financial tightening"
+
+usd_index:
+  red_above: 120
+  amber_above: 110
+  rationale: "DXY/DTWEXBGS. >120 = tight global dollar liquidity; >110 = watch EM/commodity stress"
+
+gold:
+  price_amber: 3000
+  real_yield_amber: 1.5
+  daily_move_amber: 2.0
+  rationale: "Gold >$3000 with TIPS >1.5% = trust breakdown (both hard assets and real rates elevated simultaneously)"
+
+em_fx:
+  red_above_pct: 3.0
+  amber_above_pct: 2.0
+  rationale: "USD/TRY or USD/BRL daily. >3% = EM currency crisis signal / global dollar shortage"
+
+# ── Equity Breadth ───────────────────────────────────────────────────────────
+
+spy_pcr:
+  red_above: 2.0
+  amber_above: 1.5
+  amber_below: 0.5
+  rationale: "SPY put/call ratio. >2 = extreme hedging demand; <0.5 = complacency"
+
+equity_breadth:
+  rsp_spy_red_pct: -3.0
+  rsp_spy_amber_pct: -1.5
+  iwm_spy_red_pct: -5.0
+  iwm_spy_amber_pct: -3.0
+  rationale: "RSP/SPY (equal-weight vs cap-weight) falling = market narrowing to large-cap. <-3% = breadth breakdown."
+
+# ── CFTC COT ─────────────────────────────────────────────────────────────────
+
+cot:
+  red_z: 2.0
+  amber_z: 1.0
+  calibrated: "2026-05-12"
+  rationale: "Speculative net position z-score vs 156-week history. Direction-aware: see scorers._COT_META for per-contract stress direction."
+
+# ── TSY Internals ─────────────────────────────────────────────────────────────
+
+auction_btc:
+  "2Y":  { floor: 2.5, red_margin: 0.3 }
+  "10Y": { floor: 2.4, red_margin: 0.3 }
+  "30Y": { floor: 2.3, red_margin: 0.3 }
+  calibrated: "2026-05-12"
+  rationale: "BTC floors raised from 2019 levels (2.3/2.2/2.1) to 2023-2025 observed demand (2.5/2.4/2.3). RED = floor-0.3x; AMBER = below floor."
+
+auction_indirect:
+  "2Y":  62
+  "10Y": 60
+  "30Y": 58
+  red_margin_pct: 5
+  calibrated: "2026-05-12"
+  rationale: "Post-RRP-drain foreign demand: indirect bidders (foreign CB + real money) are primary buffer. <floor = domestic dealers absorbing all = fragility."
+
+initial_claims:
+  red_above: 350_000
+  amber_above: 280_000
+  calibrated: "2024"
+  rationale: "Post-COVID labor market: <250K = tight; >280K = softening; >350K = recessionary signal"
+
+# ── Commodities ───────────────────────────────────────────────────────────────
+
+wti:
+  red_below_pct: -10
+  amber_below_pct: -5
+  amber_above_pct: 8
+  rationale: "5-day crude move. >-10% = demand shock or supply glut. >+8% = supply shock / geopolitical."
+
+copper_gold_1m:
+  red_below_pct: -8
+  amber_below_pct: -4
+  rationale: "Copper/gold ratio 1-month change. Falling = economic slowdown signal (copper = growth, gold = safety)."
+
+bdi_1m:
+  red_below_pct: -30
+  amber_below_pct: -15
+  amber_above_pct: 40
+  rationale: "Baltic Dry Index 1-month. <-30% = sharp shipping demand collapse. >+40% = supply shock / congestion."
+
+cushing_mb:
+  red_below: 25
+  amber_above: 65
+  rationale: "Cushing crude stocks (million barrels). <25 = supply crisis; >65 = demand collapse / glut."
+
+# ── OSINT / Alt Data ──────────────────────────────────────────────────────────
+
+btc_funding_ann_bps:
+  red_below: -2000
+  amber_below: -1000
+  amber_above: 3000
+  rationale: "Annualised BTC perp funding rate. <-2000 bps = liquidation cascade / capitulation. >3000 bps = extreme leverage / euphoria."
+
+cfpb_wow_pct:
+  red_above: 100
+  amber_above: 50
+  rationale: "CFPB bank complaint WoW%. Surge = retail bank stress (SVB: spike 3-4 weeks before failure)"
+
+withholding_wow_pct:
+  red_below: -8
+  amber_below: -4
+  rationale: "IRS withheld tax receipts WoW%. Persistent decline = payroll contraction / recession signal"
+
+edgar_going_concern:
+  yoy_red: 1.6
+  yoy_amber: 1.3
+  z_red: 2.5
+  absolute_red: 50
+  calibrated: "2026-05-12"
+  rationale: "YoY ratio primary signal (compares apples-to-apples across filing cycles). >1.6x = distress surge. Fallback to z-score if no YoY available."
+
+finra_short_ratio:
+  red_above: 0.60
+  amber_above: 0.52
+  rationale: "Short volume as % of total for SPY basket. >60% = heavy broad short pressure. Normal 48-52%."
+
+insider_clusters:
+  red_above: 4
+  amber_above: 2
+  rationale: "Concurrent Form 4 purchases across 3+ companies in same sector within 10 days = informed buying cluster"
+
+fdic_failures_90d:
+  red_above: 7
+  amber_above: 3
+  rationale: "Bank failures in 90-day window. Normal era: 0-2/quarter; stress: >7"
+
+cnn_fear_greed:
+  red_below: 10
+  amber_below: 25
+  amber_above: 80
+  rationale: "CNN Fear & Greed 0-100. <10 = extreme fear; >80 = greed that historically precedes corrections"
+
+crypto_fear_greed:
+  red_below: 10
+  amber_below: 20
+  amber_above: 85
+  rationale: "alt.me crypto sentiment. More volatile than CNN index, faster to extremes."
+
+bee_colony_loss_count:
+  red_above: 1_700_000
+  amber_above: 1_500_000
+  rationale: "Alan Greenspan's 'Men's Underwear Index' equivalent for agri stress. USDA NASS annual survey."
+
+# ── OSINT / Microstructure ────────────────────────────────────────────────────
+
+tsa_throughput_wow_pct:
+  red_below: -15
+  amber_below: -8
+  rationale: "TSA travel volume WoW%. Proxy for consumer mobility and economic activity."
+
+defi_tvl_wow_pct:
+  red_below: -20
+  amber_below: -10
+  rationale: "DeFiLlama total TVL WoW%. Sharp decline = crypto market stress / leverage unwinding"
