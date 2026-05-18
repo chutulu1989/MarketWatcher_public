@@ -2,6 +2,7 @@
 MarketWatcher — OpenBridge military-grade stress dashboard
 Run: streamlit run dashboard_app.py
 """
+import email.utils
 import re
 import glob
 import json
@@ -11,10 +12,11 @@ import sys
 import os
 import time
 import datetime as dt
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 import pandas as pd
 import plotly.graph_objects as go
+import requests
 import streamlit as st
 from dotenv import load_dotenv
 load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env"))
@@ -24,6 +26,27 @@ try:
     _GWR_AVAILABLE = True
 except Exception:
     _GWR_AVAILABLE = False
+
+try:
+    from dashboard import signal_views as _sv
+    _SV_AVAILABLE = True
+except Exception:
+    _sv = None  # type: ignore[assignment]
+    _SV_AVAILABLE = False
+
+try:
+    import yfinance as _yf
+    _YF_AVAILABLE = True
+except ImportError:
+    _yf = None  # type: ignore[assignment]
+    _YF_AVAILABLE = False
+
+try:
+    from fredapi import Fred as _Fred
+    _FRED_AVAILABLE = True
+except ImportError:
+    _Fred = None  # type: ignore[assignment]
+    _FRED_AVAILABLE = False
 
 # ── Page config ──────────────────────────────────────────────────────────────
 st.set_page_config(
@@ -38,6 +61,8 @@ st.set_page_config(
 _APP_ROOT        = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _OSINT_CFG_PATH  = os.path.join(_APP_ROOT, "osint_config.json")
 _GT_CACHE_PATH   = os.path.join(_APP_ROOT, "data", "google_trends_cache.json")
+_DB_PATH         = os.path.join(_APP_ROOT, "marketwatcher.db")
+_TRIGGERS_PATH   = os.path.join(_APP_ROOT, "data", "bingo_triggers.json")
 _USER_AGENT      = os.getenv("APP_USER_AGENT", "MarketWatcher/1.0 research@example.com")
 
 # Ensure project root is importable (db.py, scorers.py, fetchers.py live there)
@@ -122,6 +147,15 @@ OB = {
 SIG_COLOR = {"GREEN": OB["green"], "AMBER": OB["amber"], "RED": OB["red"], "N/A": OB["na"]}
 SIG_BG    = {"GREEN": OB["green_bg"], "AMBER": OB["amber_bg"], "RED": OB["red_bg"], "N/A": OB["na_bg"]}
 SIG_RANK  = {"RED": 3, "AMBER": 2, "GREEN": 1, "N/A": 0}
+SIG_PTS: dict[str, int] = {"RED": 100, "AMBER": 45, "GREEN": 0, "N/A": 0}
+
+# (threshold, label, OB color key) — used by both header bar and SITREP
+SCORE_THRESHOLDS: list[tuple[int, str, str]] = [
+    (55, "CRITICAL", "red"),
+    (30, "ELEVATED", "amber"),
+    (10, "MODERATE", "amber"),
+    (0,  "NOMINAL",  "green"),
+]
 
 # ── Category definitions ─────────────────────────────────────────────────────
 CATEGORIES = {
@@ -214,12 +248,12 @@ CATEGORIES = {
 }
 
 # ── Permanent data-gap stubs (always N/A — no free public source) ─────────────
-KNOWN_STUBS: set = {
+KNOWN_STUBS: frozenset[str] = frozenset({
     "FINRA ATS dark pool share",
-}
+})
 
 # ── Category weights for factor-weighted composite score ──────────────────────
-CATEGORY_WEIGHTS: dict = {
+CATEGORY_WEIGHTS: dict[str, float] = {
     "FUNDING PLUMBING":    3.0,
     "CREDIT / SPREADS":    3.0,
     "RATES / YIELD CURVE": 2.0,
@@ -237,7 +271,7 @@ CATEGORY_WEIGHTS: dict = {
 }
 
 # ── Expected max data age per metric type (days) ──────────────────────────────
-METRIC_STALENESS: dict = {
+METRIC_STALENESS: dict[str, int] = {
     "COT: 10Y Treasury spec net":    15,
     "COT: JPY spec net":             15,
     "COT: S&P 500 spec net":         15,
@@ -285,13 +319,7 @@ METRIC_STALENESS: dict = {
     # Phase D — OSINT expansion
     "KCFSI (Kansas City FSI)":           30,
     "FDIC bank failures (90d)":          1,
-    "CNN Fear & Greed":                  1,
-    "Crypto Fear & Greed":               1,
-    "DeFiLlama TVL WoW%":               1,
-    "BTC mempool fee rate":              1,
     "StockTwits GME bullish%":           1,
-    "Wiki stress article views WoW%":        1,
-    "Wiki GME views WoW%":                  1,
     "Financial news sentiment (RSS)":        1,
     "TSA throughput WoW%":               7,
     "GitHub GME commits (30d)":          7,
@@ -564,16 +592,100 @@ html, body, .stApp {{ background:{OB['bg_app']} !important; }}
 [data-testid="stSidebar"] .stRadio input:checked ~ label {{
   color:{OB['phosphor']} !important;
 }}
+
+/* Alert ticker */
+@keyframes mw_scroll {{
+  0%   {{ transform: translateX(0); }}
+  100% {{ transform: translateX(-50%); }}
+}}
+.mw-ticker-wrap {{
+  overflow: hidden;
+  background: {OB['bg_panel']};
+  border-bottom: 1px solid {OB['border']};
+  padding: 5px 0;
+  margin: 0 -1.6rem 0 -1.6rem;
+}}
+.mw-ticker-inner {{
+  display: inline-flex;
+  animation: mw_scroll 80s linear infinite;
+  font-family: 'Roboto Mono', monospace;
+  font-size: 10px;
+  letter-spacing: .06em;
+}}
+
+/* DFV / RoaringKitty alert */
+@keyframes dfv-pulse {{
+  0%   {{ border-color: #9333ea; box-shadow: 0 0 0px #9333ea44; }}
+  50%  {{ border-color: #c084fc; box-shadow: 0 0 14px #9333ea88; }}
+  100% {{ border-color: #9333ea; box-shadow: 0 0 0px #9333ea44; }}
+}}
+.dfv-alert {{
+  animation: dfv-pulse 2s ease-in-out infinite;
+  background: #0d0818;
+  border: 2px solid #9333ea;
+  border-radius: 6px;
+  padding: 12px 18px;
+  margin-bottom: 12px;
+  font-family: 'Roboto Mono', monospace;
+}}
 </style>""", unsafe_allow_html=True)
 
 
 # ── Boot sequence ─────────────────────────────────────────────────────────────
+def _build_boot_checks(
+    db_ok: bool,
+    api_keys: dict[str, bool],
+    last_run_age: int | None,
+    metric_count: int,
+    test_results: list[tuple[str, int, int, float]],
+) -> list[tuple[str, str, str]]:
+    """Return (label, detail, level) rows for the boot terminal. Pure — no Streamlit calls."""
+    data_ok = last_run_age is not None and last_run_age <= 1
+    checks: list[tuple[str, str, str]] = [
+        ("KERNEL INIT",       "OPENBRIDGE v2.1 LOADED",                           "ok"),
+        ("SQLITE DATABASE",   "ONLINE" if db_ok else "NOT FOUND — run market_dashboard.py first",
+                              "ok" if db_ok else "fail"),
+        ("FRED API KEY",      "CONFIGURED" if api_keys["FRED_API_KEY"]   else "MISSING — FRED feeds degraded",
+                              "ok" if api_keys["FRED_API_KEY"]   else "warn"),
+        ("EIA API KEY",       "CONFIGURED" if api_keys["EIA_API_KEY"]    else "MISSING — Cushing N/A",
+                              "ok" if api_keys["EIA_API_KEY"]    else "warn"),
+        ("QUANDL API KEY",    "CONFIGURED" if api_keys["QUANDL_API_KEY"] else "MISSING — VIX fallback active",
+                              "ok" if api_keys["QUANDL_API_KEY"] else "warn"),
+        ("DATA CURRENCY",     (f"CURRENT (age={last_run_age}d)" if data_ok
+                               else (f"STALE ({last_run_age}d) — RESCAN RECOMMENDED"
+                                     if last_run_age is not None else "NO SCAN ON RECORD")),
+                              "ok" if data_ok else ("warn" if last_run_age is not None else "fail")),
+        ("METRICS LOADED",    f"{metric_count} OBSERVATIONS" if metric_count else "UNKNOWN",
+                              "ok" if metric_count >= 40 else ("warn" if metric_count > 0 else "fail")),
+    ]
+    if test_results:
+        checks.append(("──── TEST SUITE ────", "", "_sep"))
+    for name, passed, failed, elapsed in test_results:
+        if failed == 0 and passed > 0:
+            level, detail = "ok",   f"{passed} PASSED  ({elapsed:.2f}s)"
+        elif failed > 0:
+            level, detail = "fail", f"{failed} FAILED  {passed} passed  ({elapsed:.2f}s)"
+        else:
+            level, detail = "warn", f"NO TESTS COLLECTED  ({elapsed:.2f}s)"
+        checks.append((f"  {name}", detail, level))
+    total_p = sum(r[1] for r in test_results)
+    total_f = sum(r[2] for r in test_results)
+    if test_results:
+        suite_status = "ok" if total_f == 0 else "fail"
+        checks.append(("  SUITE TOTAL",
+                        f"{total_p} PASSED  {total_f} FAILED" if total_f else f"{total_p} PASSED  ALL GREEN",
+                        suite_status))
+    checks.append(("THREAT ENGINE",
+                   "READY — FACTOR-WEIGHTED COMPOSITE ACTIVE" if total_f == 0 else "DEGRADED — FIX FAILING TESTS",
+                   "ok" if total_f == 0 else "warn"))
+    return checks
+
+
 def _run_pytest_module(test_file: str) -> tuple[int, int, float]:
     """Run a single pytest file. Returns (passed, failed, elapsed_sec)."""
-    import subprocess as _sp
     t0 = time.monotonic()
     try:
-        r = _sp.run(
+        r = subprocess.run(
             [sys.executable, "-m", "pytest", test_file, "--tb=no"],
             capture_output=True, text=True, cwd=_APP_ROOT, timeout=30,
         )
@@ -620,62 +732,15 @@ def render_boot_sequence() -> None:
     except Exception:
         pass
 
-    data_ok = last_run_age is not None and last_run_age <= 1
-
     # ── Run actual pytest suite (blocking, before display loop) ───────────────
     test_files = sorted(glob.glob(os.path.join(tests_dir, "test_*.py"))) if os.path.isdir(tests_dir) else []
-    test_results: list[tuple[str, int, int, float]] = []  # (filename, passed, failed, elapsed)
+    test_results: list[tuple[str, int, int, float]] = []
     for tf in test_files:
         passed, failed, elapsed = _run_pytest_module(tf)
         test_results.append((os.path.basename(tf), passed, failed, elapsed))
 
     SEP = "─" * 60
-
-    # (label, detail, level)  level: "ok" | "warn" | "fail"
-    checks: list[tuple[str, str, str]] = [
-        ("KERNEL INIT",       "OPENBRIDGE v2.1 LOADED",                           "ok"),
-        ("SQLITE DATABASE",   "ONLINE" if db_ok else "NOT FOUND — run market_dashboard.py first",
-                              "ok" if db_ok else "fail"),
-        ("FRED API KEY",      "CONFIGURED" if api_keys["FRED_API_KEY"]   else "MISSING — FRED feeds degraded",
-                              "ok" if api_keys["FRED_API_KEY"]   else "warn"),
-        ("EIA API KEY",       "CONFIGURED" if api_keys["EIA_API_KEY"]    else "MISSING — Cushing N/A",
-                              "ok" if api_keys["EIA_API_KEY"]    else "warn"),
-        ("QUANDL API KEY",    "CONFIGURED" if api_keys["QUANDL_API_KEY"] else "MISSING — VIX fallback active",
-                              "ok" if api_keys["QUANDL_API_KEY"] else "warn"),
-        ("DATA CURRENCY",     (f"CURRENT (age={last_run_age}d)" if data_ok
-                               else (f"STALE ({last_run_age}d) — RESCAN RECOMMENDED"
-                                     if last_run_age is not None else "NO SCAN ON RECORD")),
-                              "ok" if data_ok else ("warn" if last_run_age is not None else "fail")),
-        ("METRICS LOADED",    f"{metric_count} OBSERVATIONS" if metric_count else "UNKNOWN",
-                              "ok" if metric_count >= 40 else ("warn" if metric_count > 0 else "fail")),
-    ]
-
-    # Inject test module results
-    if test_results:
-        checks.append(("──── TEST SUITE ────", "", "_sep"))
-    for name, passed, failed, elapsed in test_results:
-        if failed == 0 and passed > 0:
-            level  = "ok"
-            detail = f"{passed} PASSED  ({elapsed:.2f}s)"
-        elif failed > 0:
-            level  = "fail"
-            detail = f"{failed} FAILED  {passed} passed  ({elapsed:.2f}s)"
-        else:
-            level  = "warn"
-            detail = f"NO TESTS COLLECTED  ({elapsed:.2f}s)"
-        checks.append((f"  {name}", detail, level))
-
-    total_p = sum(r[1] for r in test_results)
-    total_f = sum(r[2] for r in test_results)
-    if test_results:
-        suite_status = "ok" if total_f == 0 else "fail"
-        checks.append(("  SUITE TOTAL",
-                        f"{total_p} PASSED  {total_f} FAILED" if total_f else f"{total_p} PASSED  ALL GREEN",
-                        suite_status))
-
-    checks.append(("THREAT ENGINE",
-                   "READY — FACTOR-WEIGHTED COMPOSITE ACTIVE" if total_f == 0 else "DEGRADED — FIX FAILING TESTS",
-                   "ok" if total_f == 0 else "warn"))
+    checks = _build_boot_checks(db_ok, api_keys, last_run_age, metric_count, test_results)
 
     STATUS = {
         "ok":   ("[  OK  ]",  OB["green"]),
@@ -760,13 +825,18 @@ _NAV_SECTIONS = [
     "FULL TABLE",
     "GAMESHIRE WAR ROOM",
     "OSINT CONFIG",
+    "SIGNAL TAPE",
+    "ALERT LOG",
+    "STRESS EPISODES",
+    "TWEET × PRICE",
+    "MACRO CALENDAR",
+    "CO-OCCURRENCE",
 ]
 
 
 def _render_sidebar(composite: str, w_score: int, counts: dict, latest_date) -> str:
     """Render sidebar threat panel + navigation. Returns selected section name."""
-    # Force Streamlit's internal sidebar state to expanded every run
-    st.session_state["sidebar_state"] = "expanded"
+    # Sidebar is kept permanently visible via CSS in inject_css() — no runtime key needed.
     cc  = SIG_COLOR.get(composite, OB["na"])
     ts  = str(latest_date) if latest_date else "—"
     red_n   = counts.get("RED",   0)
@@ -866,7 +936,7 @@ def section_label(text: str) -> str:
     )
 
 
-def hr() -> str:
+def _hrule() -> str:
     return f'<hr style="border:none;border-top:1px solid {OB["border"]};margin:8px 0;">'
 
 
@@ -881,7 +951,7 @@ def get_signal(name: str, lookup: dict) -> str:
     return "N/A"
 
 
-def worst(signals) -> str:
+def worst(signals: list[str]) -> str:
     return max(signals, key=lambda s: SIG_RANK.get(s, 0))
 
 
@@ -934,7 +1004,7 @@ def get_signal_deltas(frames: dict) -> dict:
         return {}
     latest = dict(zip(frames[dates[-1]]["Metric"], frames[dates[-1]]["Signal"]))
     prior  = dict(zip(frames[dates[-2]]["Metric"], frames[dates[-2]]["Signal"]))
-    rank   = {"RED": 3, "AMBER": 2, "GREEN": 1, "N/A": 0}
+    rank   = SIG_RANK
     deltas = {}
     for m in latest:
         r_now  = rank.get(latest.get(m, "N/A"), 0)
@@ -951,7 +1021,7 @@ def get_signal_deltas(frames: dict) -> dict:
 # ── Analytics helpers ─────────────────────────────────────────────────────────
 def _compute_score_history(all_df) -> dict:
     """Return {date: weighted_score_int} for every scan date in all_df."""
-    sig_pts = {"RED": 100, "AMBER": 45, "GREEN": 0, "N/A": 0}
+    sig_pts = SIG_PTS
     result = {}
     for date, grp in all_df.groupby("Date"):
         lk = dict(zip(grp["Metric"], grp["Signal"]))
@@ -969,7 +1039,7 @@ def _compute_score_history(all_df) -> dict:
 
 def _compute_category_scores(latest_df) -> dict:
     """Return {cat: 0-100 score} for latest scan."""
-    sig_pts = {"RED": 100, "AMBER": 45, "GREEN": 0, "N/A": 0}
+    sig_pts = SIG_PTS
     lk = dict(zip(latest_df["Metric"], latest_df["Signal"]))
     result = {}
     for cat, metrics in CATEGORIES.items():
@@ -1006,11 +1076,13 @@ def _compute_streaks(all_df) -> dict:
     return streaks
 
 
-def _compute_osint_market_divergence(latest_df):
+def _compute_osint_market_divergence(
+    latest_df: pd.DataFrame,
+) -> tuple[list[tuple[str, str]], float, float]:
     """Compare OSINT/alt signals vs. core market signals.
     Returns (divergences_list, market_avg_rank, osint_avg_rank)."""
     lk = dict(zip(latest_df["Metric"], latest_df["Signal"]))
-    rank = {"RED": 3, "AMBER": 2, "GREEN": 1, "N/A": 0}
+    rank = SIG_RANK
     market_cats = {"FUNDING PLUMBING", "CREDIT / SPREADS", "RATES / YIELD CURVE",
                    "VOLATILITY / TAIL", "JPY / CARRY", "EQUITY BREADTH"}
     osint_cats  = {"OSINT / ALT DATA", "ADVANCED", "INSIDER / FLOW"}
@@ -1050,30 +1122,10 @@ def render_ticker(latest_df) -> None:
             f'◈ {row["Metric"]}: {det}</span>'
         )
     content = "".join(items) * 2   # duplicate for seamless loop
-    st.markdown(f"""
-<style>
-@keyframes mw_scroll {{
-  0%   {{ transform: translateX(0); }}
-  100% {{ transform: translateX(-50%); }}
-}}
-.mw-ticker-wrap {{
-  overflow: hidden;
-  background: {OB['bg_panel']};
-  border-bottom: 1px solid {OB['border']};
-  padding: 5px 0;
-  margin: 0 -1.6rem 0 -1.6rem;
-}}
-.mw-ticker-inner {{
-  display: inline-flex;
-  animation: mw_scroll 80s linear infinite;
-  font-family: 'Roboto Mono', monospace;
-  font-size: 10px;
-  letter-spacing: .06em;
-}}
-</style>
-<div class="mw-ticker-wrap">
-  <div class="mw-ticker-inner">{content}</div>
-</div>""", unsafe_allow_html=True)
+    st.markdown(
+        f'<div class="mw-ticker-wrap"><div class="mw-ticker-inner">{content}</div></div>',
+        unsafe_allow_html=True,
+    )
 
 
 # ── System topbar ─────────────────────────────────────────────────────────────
@@ -1112,7 +1164,6 @@ def _check_systemic_convergence(lookup: dict) -> str | None:
 
 
 def _render_systemic_alert(msg: str) -> None:
-    import streamlit as st
     st.markdown(
         f'<div style="background:#ff000022;border:1.5px solid #ff4444;border-radius:6px;'
         f'padding:10px 16px;margin:8px 0;font-family:Roboto Mono,monospace;font-size:12px;'
@@ -1123,14 +1174,19 @@ def _render_systemic_alert(msg: str) -> None:
 
 
 # ── Header ────────────────────────────────────────────────────────────────────
-def render_header(latest_date, counts, composite, weighted_score=None):
+def render_header(
+    latest_date: dt.date | None,
+    counts: dict[str, int],
+    composite: str,
+    weighted_score: int | None = None,
+) -> None:
     red_n   = counts.get("RED",   0)
     amber_n = counts.get("AMBER", 0)
     green_n = counts.get("GREEN", 0)
     na_n    = counts.get("N/A",   0)
     total   = red_n + amber_n + green_n
     score   = weighted_score if weighted_score is not None else int((red_n * 100 + amber_n * 45) / max(total, 1))
-    bar_c   = OB["red"] if score >= 55 else OB["amber"] if score >= 20 else OB["green"]
+    bar_c   = next(OB[col] for thr, _, col in SCORE_THRESHOLDS if score >= thr)
     cc      = SIG_COLOR.get(composite, OB["na"])
     ts      = latest_date.strftime("%Y-%m-%d") if latest_date else "—"
     dot_h   = dot(composite, 18)
@@ -1371,7 +1427,7 @@ def render_timeseries(all_df) -> None:
 
 # ── Factor-weighted composite score ──────────────────────────────────────────
 def compute_weighted_score(latest_df, lookup: dict) -> int:
-    sig_pts = {"RED": 100, "AMBER": 45, "GREEN": 0, "N/A": 0}
+    sig_pts = SIG_PTS
     total_w = 0.0
     total_s = 0.0
     for cat, metrics in CATEGORIES.items():
@@ -1400,129 +1456,117 @@ def get_staleness_label(metric: str, fetched_at) -> str:
     return ""
 
 
-# ── Analytics panel ───────────────────────────────────────────────────────────
-def render_analytics(all_df, latest_df) -> None:
-    st.markdown(section_label("COMPOSITE ANALYTICS"), unsafe_allow_html=True)
-    streaks = _compute_streaks(all_df)
+# ── Analytics sub-renderers (called inside render_analytics column contexts) ──
 
-    # 1. Composite Score Time Series ──────────────────────────────────────────
+def _chart_score_history(all_df: pd.DataFrame) -> None:
     st.markdown(
         f'<div style="font-family:Roboto Mono,monospace;font-size:8.5px;font-weight:700;'
         f'color:{OB["text_label"]};letter-spacing:.12em;margin:10px 0 4px;">'
         f'COMPOSITE STRESS SCORE — HISTORY</div>', unsafe_allow_html=True)
     score_hist = _compute_score_history(all_df)
-    if score_hist:
-        dates_sorted = sorted(score_hist.keys())
-        scores = [score_hist[d] for d in dates_sorted]
-        pt_colors = [
-            OB["red"] if s >= 55 else OB["amber"] if s >= 10 else OB["green"]
-            for s in scores
-        ]
-        fig = go.Figure()
-        fig.add_hrect(y0=55, y1=100, fillcolor=OB["red"],   opacity=0.08, line_width=0)
-        fig.add_hrect(y0=30, y1=55,  fillcolor=OB["amber"], opacity=0.07, line_width=0)
-        fig.add_hrect(y0=10, y1=30,  fillcolor=OB["amber"], opacity=0.04, line_width=0)
-        fig.add_hrect(y0=0,  y1=10,  fillcolor=OB["green"], opacity=0.06, line_width=0)
-        for y, label, col in [(55, "CRITICAL", OB["red"]), (30, "ELEVATED", OB["amber"]),
-                               (10, "MODERATE", OB["amber"])]:
-            fig.add_hline(y=y, line_dash="dot", line_color=col, line_width=0.7,
-                          annotation_text=label, annotation_position="right",
-                          annotation_font=dict(size=8, color=col))
-        fig.add_trace(go.Scatter(
-            x=[str(d) for d in dates_sorted], y=scores, mode="lines+markers",
-            line=dict(color=OB["accent"], width=2),
-            marker=dict(size=7, color=pt_colors, line=dict(width=1, color=OB["bg_panel"])),
-            hovertemplate="<b>%{x}</b><br>Score: %{y}<extra></extra>",
-        ))
-        fig.update_layout(
-            paper_bgcolor=OB["bg_panel"], plot_bgcolor=OB["bg_surface"],
-            font=dict(family="Roboto Mono, monospace", color=OB["text_dim"], size=10),
-            margin=dict(l=40, r=90, t=10, b=40), height=220, showlegend=False,
-            yaxis=dict(range=[0, 100], showgrid=True, gridcolor=OB["border"],
-                       gridwidth=0.4, zeroline=False),
-            xaxis=dict(showgrid=False, zeroline=False, tickangle=-30),
-        )
-        st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
-    else:
+    if not score_hist:
         st.markdown(
             f'<div style="color:{OB["text_dim"]};font-size:11px;'
             f'font-family:Roboto Mono,monospace;padding:12px;">'
             f'NO HISTORY — RUN MULTIPLE SCANS TO POPULATE</div>', unsafe_allow_html=True)
+        return
+    dates_sorted = sorted(score_hist.keys())
+    scores = [score_hist[d] for d in dates_sorted]
+    pt_colors = [OB["red"] if s >= 55 else OB["amber"] if s >= 10 else OB["green"] for s in scores]
+    fig = go.Figure()
+    fig.add_hrect(y0=55, y1=100, fillcolor=OB["red"],   opacity=0.08, line_width=0)
+    fig.add_hrect(y0=30, y1=55,  fillcolor=OB["amber"], opacity=0.07, line_width=0)
+    fig.add_hrect(y0=10, y1=30,  fillcolor=OB["amber"], opacity=0.04, line_width=0)
+    fig.add_hrect(y0=0,  y1=10,  fillcolor=OB["green"], opacity=0.06, line_width=0)
+    for y, label, col in [(55, "CRITICAL", OB["red"]), (30, "ELEVATED", OB["amber"]),
+                           (10, "MODERATE", OB["amber"])]:
+        fig.add_hline(y=y, line_dash="dot", line_color=col, line_width=0.7,
+                      annotation_text=label, annotation_position="right",
+                      annotation_font=dict(size=8, color=col))
+    fig.add_trace(go.Scatter(
+        x=[str(d) for d in dates_sorted], y=scores, mode="lines+markers",
+        line=dict(color=OB["accent"], width=2),
+        marker=dict(size=7, color=pt_colors, line=dict(width=1, color=OB["bg_panel"])),
+        hovertemplate="<b>%{x}</b><br>Score: %{y}<extra></extra>",
+    ))
+    fig.update_layout(
+        paper_bgcolor=OB["bg_panel"], plot_bgcolor=OB["bg_surface"],
+        font=dict(family="Roboto Mono, monospace", color=OB["text_dim"], size=10),
+        margin=dict(l=40, r=90, t=10, b=40), height=220, showlegend=False,
+        yaxis=dict(range=[0, 100], showgrid=True, gridcolor=OB["border"],
+                   gridwidth=0.4, zeroline=False),
+        xaxis=dict(showgrid=False, zeroline=False, tickangle=-30),
+    )
+    st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
 
-    col1, col2 = st.columns(2)
 
-    # 2. Category Radar ───────────────────────────────────────────────────────
-    with col1:
-        st.markdown(
-            f'<div style="font-family:Roboto Mono,monospace;font-size:8.5px;font-weight:700;'
-            f'color:{OB["text_label"]};letter-spacing:.12em;margin:10px 0 4px;">'
-            f'CATEGORY STRESS RADAR</div>', unsafe_allow_html=True)
-        cat_scores = _compute_category_scores(latest_df)
-        cats = list(cat_scores.keys())
-        vals = [cat_scores[c] for c in cats]
-        fig2 = go.Figure()
-        fig2.add_trace(go.Scatterpolar(
-            r=vals + [vals[0]], theta=cats + [cats[0]],
-            fill="toself",
-            fillcolor=_rgba(OB["red"], 0.13),
-            line=dict(color=OB["accent"], width=1.5),
-            hovertemplate="<b>%{theta}</b><br>Score: %{r}<extra></extra>",
-        ))
-        fig2.update_layout(
-            paper_bgcolor=OB["bg_panel"],
-            polar=dict(
-                bgcolor=OB["bg_surface"],
-                radialaxis=dict(visible=True, range=[0, 100], tickfont=dict(size=7),
-                                gridcolor=OB["border"], linecolor=OB["border"]),
-                angularaxis=dict(tickfont=dict(size=7.5), linecolor=OB["border"],
-                                 gridcolor=OB["border"]),
-            ),
-            font=dict(family="Roboto Mono, monospace", color=OB["text_label"], size=8),
-            margin=dict(l=20, r=20, t=20, b=20), height=320, showlegend=False,
-        )
-        st.plotly_chart(fig2, use_container_width=True, config={"displayModeBar": False})
+def _chart_category_radar(latest_df: pd.DataFrame) -> None:
+    st.markdown(
+        f'<div style="font-family:Roboto Mono,monospace;font-size:8.5px;font-weight:700;'
+        f'color:{OB["text_label"]};letter-spacing:.12em;margin:10px 0 4px;">'
+        f'CATEGORY STRESS RADAR</div>', unsafe_allow_html=True)
+    cat_scores = _compute_category_scores(latest_df)
+    cats = list(cat_scores.keys())
+    vals = [cat_scores[c] for c in cats]
+    fig2 = go.Figure()
+    fig2.add_trace(go.Scatterpolar(
+        r=vals + [vals[0]], theta=cats + [cats[0]],
+        fill="toself", fillcolor=_rgba(OB["red"], 0.13),
+        line=dict(color=OB["accent"], width=1.5),
+        hovertemplate="<b>%{theta}</b><br>Score: %{r}<extra></extra>",
+    ))
+    fig2.update_layout(
+        paper_bgcolor=OB["bg_panel"],
+        polar=dict(
+            bgcolor=OB["bg_surface"],
+            radialaxis=dict(visible=True, range=[0, 100], tickfont=dict(size=7),
+                            gridcolor=OB["border"], linecolor=OB["border"]),
+            angularaxis=dict(tickfont=dict(size=7.5), linecolor=OB["border"],
+                             gridcolor=OB["border"]),
+        ),
+        font=dict(family="Roboto Mono, monospace", color=OB["text_label"], size=8),
+        margin=dict(l=20, r=20, t=20, b=20), height=320, showlegend=False,
+    )
+    st.plotly_chart(fig2, use_container_width=True, config={"displayModeBar": False})
 
-    # 3. Score Attribution (horizontal bar) ────────────────────────────────
-    with col2:
-        st.markdown(
-            f'<div style="font-family:Roboto Mono,monospace;font-size:8.5px;font-weight:700;'
-            f'color:{OB["text_label"]};letter-spacing:.12em;margin:10px 0 4px;">'
-            f'SCORE ATTRIBUTION BY CATEGORY</div>', unsafe_allow_html=True)
-        sig_pts = {"RED": 100, "AMBER": 45, "GREEN": 0, "N/A": 0}
-        lk = dict(zip(latest_df["Metric"], latest_df["Signal"]))
-        contrib = {}
-        for cat, metrics in CATEGORIES.items():
-            w = CATEGORY_WEIGHTS.get(cat, 1.0)
-            cnt = pts = 0
-            for m in metrics:
-                if m not in KNOWN_STUBS:
-                    cnt += 1
-                    pts += sig_pts.get(lk.get(m, "N/A"), 0)
-            contrib[cat] = round((pts / max(cnt, 1)) * w / 100, 2)
-        sorted_cats = sorted(contrib, key=contrib.get, reverse=True)
-        bar_vals = [contrib[c] for c in sorted_cats]
-        bar_colors = [
-            OB["red"] if v >= 55 else OB["amber"] if v >= 25 else OB["green"]
-            for v in bar_vals
-        ]
-        fig3 = go.Figure(go.Bar(
-            x=bar_vals, y=sorted_cats, orientation="h",
-            marker_color=bar_colors,
-            text=[f"{v:.2f}" for v in bar_vals], textposition="outside",
-            textfont=dict(size=8, color=OB["text_dim"]),
-            hovertemplate="<b>%{y}</b><br>Contribution: %{x:.2f}<extra></extra>",
-        ))
-        fig3.update_layout(
-            paper_bgcolor=OB["bg_panel"], plot_bgcolor=OB["bg_surface"],
-            font=dict(family="Roboto Mono, monospace", color=OB["text_dim"], size=8),
-            margin=dict(l=10, r=50, t=10, b=10), height=320, showlegend=False,
-            xaxis=dict(showgrid=True, gridcolor=OB["border"], gridwidth=0.4, zeroline=True,
-                       zerolinecolor=OB["border"]),
-            yaxis=dict(showgrid=False, zeroline=False, tickfont=dict(size=7.5)),
-        )
-        st.plotly_chart(fig3, use_container_width=True, config={"displayModeBar": False})
 
-    # 4. OSINT vs. Market Divergence Panel ────────────────────────────────────
+def _chart_score_attribution(latest_df: pd.DataFrame) -> None:
+    st.markdown(
+        f'<div style="font-family:Roboto Mono,monospace;font-size:8.5px;font-weight:700;'
+        f'color:{OB["text_label"]};letter-spacing:.12em;margin:10px 0 4px;">'
+        f'SCORE ATTRIBUTION BY CATEGORY</div>', unsafe_allow_html=True)
+    lk = dict(zip(latest_df["Metric"], latest_df["Signal"]))
+    contrib = {}
+    for cat, metrics in CATEGORIES.items():
+        w = CATEGORY_WEIGHTS.get(cat, 1.0)
+        cnt = pts = 0
+        for m in metrics:
+            if m not in KNOWN_STUBS:
+                cnt += 1
+                pts += SIG_PTS.get(lk.get(m, "N/A"), 0)
+        contrib[cat] = round((pts / max(cnt, 1)) * w / 100, 2)
+    sorted_cats = sorted(contrib, key=contrib.get, reverse=True)
+    bar_vals = [contrib[c] for c in sorted_cats]
+    bar_colors = [OB["red"] if v >= 55 else OB["amber"] if v >= 25 else OB["green"] for v in bar_vals]
+    fig3 = go.Figure(go.Bar(
+        x=bar_vals, y=sorted_cats, orientation="h",
+        marker_color=bar_colors,
+        text=[f"{v:.2f}" for v in bar_vals], textposition="outside",
+        textfont=dict(size=8, color=OB["text_dim"]),
+        hovertemplate="<b>%{y}</b><br>Contribution: %{x:.2f}<extra></extra>",
+    ))
+    fig3.update_layout(
+        paper_bgcolor=OB["bg_panel"], plot_bgcolor=OB["bg_surface"],
+        font=dict(family="Roboto Mono, monospace", color=OB["text_dim"], size=8),
+        margin=dict(l=10, r=50, t=10, b=10), height=320, showlegend=False,
+        xaxis=dict(showgrid=True, gridcolor=OB["border"], gridwidth=0.4, zeroline=True,
+                   zerolinecolor=OB["border"]),
+        yaxis=dict(showgrid=False, zeroline=False, tickfont=dict(size=7.5)),
+    )
+    st.plotly_chart(fig3, use_container_width=True, config={"displayModeBar": False})
+
+
+def _render_osint_divergence_panel(latest_df: pd.DataFrame) -> None:
     div_list, market_avg, osint_avg = _compute_osint_market_divergence(latest_df)
     divergence_score = osint_avg - market_avg
     if divergence_score >= 0.8:
@@ -1533,7 +1577,6 @@ def render_analytics(all_df, latest_df) -> None:
         div_label, div_col = "MARKET LEADS OSINT — POSSIBLE LAG", OB["amber"]
     else:
         div_label, div_col = "ALIGNED", OB["green"]
-
     st.markdown(_html(f"""
 <div style="background:{OB['bg_panel']};border:1px solid {div_col}44;border-left:3px solid {div_col};
             padding:10px 14px;margin:12px 0 4px;">
@@ -1544,7 +1587,6 @@ def render_analytics(all_df, latest_df) -> None:
   <span style="font-family:Roboto Mono,monospace;font-size:8px;color:{OB['text_dim']};margin-left:14px;">
     market rank avg: {market_avg:.2f} &nbsp;|&nbsp; osint rank avg: {osint_avg:.2f}</span>
 </div>"""), unsafe_allow_html=True)
-
     if div_list:
         items_html = "".join(
             f'<span style="font-family:Roboto Mono,monospace;font-size:8px;'
@@ -1558,93 +1600,79 @@ def render_analytics(all_df, latest_df) -> None:
             f'color:{OB["text_dim"]};padding:5px 0 2px;">NO SIGNIFICANT OSINT/MARKET DIVERGENCE DETECTED</div>',
             unsafe_allow_html=True)
 
-    st.markdown("<div style='margin-top:14px;'></div>", unsafe_allow_html=True)
-    col_a, col_b = st.columns(2)
 
-    # 5. Signal count stacked bar (RED/AMBER/GREEN per scan date) ─────────────
-    with col_a:
+def _chart_signal_distribution(all_df: pd.DataFrame) -> None:
+    st.markdown(
+        f'<div style="font-family:Roboto Mono,monospace;font-size:8.5px;font-weight:700;'
+        f'color:{OB["text_label"]};letter-spacing:.12em;margin-bottom:4px;">'
+        f'SIGNAL DISTRIBUTION OVER TIME</div>', unsafe_allow_html=True)
+    if all_df.empty:
         st.markdown(
-            f'<div style="font-family:Roboto Mono,monospace;font-size:8.5px;font-weight:700;'
-            f'color:{OB["text_label"]};letter-spacing:.12em;margin-bottom:4px;">'
-            f'SIGNAL DISTRIBUTION OVER TIME</div>', unsafe_allow_html=True)
-        if not all_df.empty:
-            dist = (
-                all_df.groupby(["Date", "Signal"])
-                .size().reset_index(name="Count")
-            )
-            dates_u = sorted(dist["Date"].unique())
-            def _sig_counts(sig):
-                row = dist[dist["Signal"] == sig].set_index("Date")["Count"]
-                return [int(row.get(d, 0)) for d in dates_u]
-            fig_d = go.Figure()
-            for sig, col in [("GREEN", OB["green"]), ("AMBER", OB["amber"]), ("RED", OB["red"])]:
-                fig_d.add_trace(go.Bar(
-                    x=[str(d) for d in dates_u], y=_sig_counts(sig),
-                    name=sig, marker_color=col,
-                    hovertemplate=f"<b>%{{x}}</b><br>{sig}: %{{y}}<extra></extra>",
-                ))
-            fig_d.update_layout(
-                barmode="stack",
-                paper_bgcolor=OB["bg_panel"], plot_bgcolor=OB["bg_surface"],
-                font=dict(family="Roboto Mono, monospace", color=OB["text_dim"], size=9),
-                margin=dict(l=30, r=10, t=10, b=40), height=240,
-                legend=dict(orientation="h", x=0, y=1.08,
-                            font=dict(size=8, color=OB["text_label"])),
-                xaxis=dict(showgrid=False, zeroline=False, tickangle=-30),
-                yaxis=dict(showgrid=True, gridcolor=OB["border"], gridwidth=0.4, zeroline=False),
-            )
-            st.plotly_chart(fig_d, use_container_width=True, config={"displayModeBar": False})
-        else:
-            st.markdown(
-                f'<div style="color:{OB["text_dim"]};font-size:11px;font-family:Roboto Mono,monospace;'
-                f'padding:12px;">NO HISTORY DATA YET</div>', unsafe_allow_html=True)
+            f'<div style="color:{OB["text_dim"]};font-size:11px;font-family:Roboto Mono,monospace;'
+            f'padding:12px;">NO HISTORY DATA YET</div>', unsafe_allow_html=True)
+        return
+    dist = all_df.groupby(["Date", "Signal"]).size().reset_index(name="Count")
+    dates_u = sorted(dist["Date"].unique())
+    def _sig_counts(sig):
+        row = dist[dist["Signal"] == sig].set_index("Date")["Count"]
+        return [int(row.get(d, 0)) for d in dates_u]
+    fig_d = go.Figure()
+    for sig, col in [("GREEN", OB["green"]), ("AMBER", OB["amber"]), ("RED", OB["red"])]:
+        fig_d.add_trace(go.Bar(
+            x=[str(d) for d in dates_u], y=_sig_counts(sig),
+            name=sig, marker_color=col,
+            hovertemplate=f"<b>%{{x}}</b><br>{sig}: %{{y}}<extra></extra>",
+        ))
+    fig_d.update_layout(
+        barmode="stack",
+        paper_bgcolor=OB["bg_panel"], plot_bgcolor=OB["bg_surface"],
+        font=dict(family="Roboto Mono, monospace", color=OB["text_dim"], size=9),
+        margin=dict(l=30, r=10, t=10, b=40), height=240,
+        legend=dict(orientation="h", x=0, y=1.08, font=dict(size=8, color=OB["text_label"])),
+        xaxis=dict(showgrid=False, zeroline=False, tickangle=-30),
+        yaxis=dict(showgrid=True, gridcolor=OB["border"], gridwidth=0.4, zeroline=False),
+    )
+    st.plotly_chart(fig_d, use_container_width=True, config={"displayModeBar": False})
 
-    # 6. Category score delta table (current vs prior scan) ───────────────────
-    with col_b:
-        st.markdown(
-            f'<div style="font-family:Roboto Mono,monospace;font-size:8.5px;font-weight:700;'
-            f'color:{OB["text_label"]};letter-spacing:.12em;margin-bottom:4px;">'
-            f'CATEGORY TREND (vs PRIOR SCAN)</div>', unsafe_allow_html=True)
-        dates_all = sorted(all_df["Date"].unique())
-        cat_scores_now = _compute_category_scores(latest_df)
-        if len(dates_all) >= 2:
-            prior_df = all_df[all_df["Date"] == dates_all[-2]]
-            cat_scores_prior = _compute_category_scores(prior_df)
-        else:
-            cat_scores_prior = {}
 
-        rows_delta = ""
-        for cat in CATEGORIES:
-            now_s   = cat_scores_now.get(cat, 0)
-            prior_s = cat_scores_prior.get(cat, 0)
-            delta_v = now_s - prior_s
-            if delta_v > 5:
-                delta_str = f'<span style="color:{OB["red"]};">+{delta_v}</span>'
-            elif delta_v < -5:
-                delta_str = f'<span style="color:{OB["green"]};">{delta_v}</span>'
-            else:
-                delta_str = f'<span style="color:{OB["text_dim"]};">{delta_v:+d}</span>'
-            if now_s >= 55:   bar_c = OB["red"]
-            elif now_s >= 25: bar_c = OB["amber"]
-            else:             bar_c = OB["green"]
-            bar_w = max(now_s, 2)
-            rows_delta += (
-                f'<tr>'
-                f'<td style="font-family:Roboto Mono,monospace;font-size:8px;color:{OB["text_label"]};'
-                f'padding:3px 6px;white-space:nowrap;">{cat}</td>'
-                f'<td style="padding:3px 6px;min-width:80px;">'
-                f'<div style="background:{bar_c}33;border-radius:1px;height:6px;'
-                f'width:{bar_w}%;max-width:100%;"></div></td>'
-                f'<td style="font-family:Roboto Mono,monospace;font-size:8px;color:{bar_c};'
-                f'padding:3px 6px;text-align:right;">{now_s}</td>'
-                f'<td style="font-family:Roboto Mono,monospace;font-size:8px;'
-                f'padding:3px 6px;text-align:right;">{delta_str}</td>'
-                f'</tr>'
-            )
-        th_s = (f'style="font-family:Roboto Mono,monospace;font-size:7.5px;color:{OB["text_dim"]};'
-                f'letter-spacing:.14em;padding:3px 6px;background:{OB["bg_surface"]};'
-                f'border-bottom:1px solid {OB["border"]};text-align:left;"')
-        st.markdown(_html(f"""
+def _render_category_trend_table(all_df: pd.DataFrame, latest_df: pd.DataFrame) -> None:
+    st.markdown(
+        f'<div style="font-family:Roboto Mono,monospace;font-size:8.5px;font-weight:700;'
+        f'color:{OB["text_label"]};letter-spacing:.12em;margin-bottom:4px;">'
+        f'CATEGORY TREND (vs PRIOR SCAN)</div>', unsafe_allow_html=True)
+    dates_all = sorted(all_df["Date"].unique())
+    cat_scores_now = _compute_category_scores(latest_df)
+    cat_scores_prior = _compute_category_scores(all_df[all_df["Date"] == dates_all[-2]]) if len(dates_all) >= 2 else {}
+    rows_delta = ""
+    for cat in CATEGORIES:
+        now_s   = cat_scores_now.get(cat, 0)
+        prior_s = cat_scores_prior.get(cat, 0)
+        delta_v = now_s - prior_s
+        if delta_v > 5:
+            delta_str = f'<span style="color:{OB["red"]};">+{delta_v}</span>'
+        elif delta_v < -5:
+            delta_str = f'<span style="color:{OB["green"]};">{delta_v}</span>'
+        else:
+            delta_str = f'<span style="color:{OB["text_dim"]};">{delta_v:+d}</span>'
+        bar_c = OB["red"] if now_s >= 55 else OB["amber"] if now_s >= 25 else OB["green"]
+        bar_w = max(now_s, 2)
+        rows_delta += (
+            f'<tr>'
+            f'<td style="font-family:Roboto Mono,monospace;font-size:8px;color:{OB["text_label"]};'
+            f'padding:3px 6px;white-space:nowrap;">{cat}</td>'
+            f'<td style="padding:3px 6px;min-width:80px;">'
+            f'<div style="background:{bar_c}33;border-radius:1px;height:6px;'
+            f'width:{bar_w}%;max-width:100%;"></div></td>'
+            f'<td style="font-family:Roboto Mono,monospace;font-size:8px;color:{bar_c};'
+            f'padding:3px 6px;text-align:right;">{now_s}</td>'
+            f'<td style="font-family:Roboto Mono,monospace;font-size:8px;'
+            f'padding:3px 6px;text-align:right;">{delta_str}</td>'
+            f'</tr>'
+        )
+    th_s = (f'style="font-family:Roboto Mono,monospace;font-size:7.5px;color:{OB["text_dim"]};'
+            f'letter-spacing:.14em;padding:3px 6px;background:{OB["bg_surface"]};'
+            f'border-bottom:1px solid {OB["border"]};text-align:left;"')
+    st.markdown(_html(f"""
 <div style="background:{OB['bg_panel']};border:1px solid {OB['border']};
             overflow:auto;max-height:240px;">
   <table style="width:100%;border-collapse:collapse;">
@@ -1657,14 +1685,15 @@ def render_analytics(all_df, latest_df) -> None:
   </table>
 </div>"""), unsafe_allow_html=True)
 
-    # 7. Streak leaderboard ───────────────────────────────────────────────────
+
+def _render_streak_leaderboard(streaks: dict, latest_df: pd.DataFrame) -> None:
     st.markdown(
         f'<div style="font-family:Roboto Mono,monospace;font-size:8.5px;font-weight:700;'
         f'color:{OB["text_label"]};letter-spacing:.12em;margin:14px 0 4px;">'
         f'LONGEST RUNNING ALERTS</div>', unsafe_allow_html=True)
     top_streaks = sorted(
         [(m, n) for m, n in streaks.items() if n >= 2],
-        key=lambda x: x[1], reverse=True
+        key=lambda x: x[1], reverse=True,
     )[:12]
     if top_streaks:
         lk = dict(zip(latest_df["Metric"], latest_df["Signal"]))
@@ -1682,6 +1711,31 @@ def render_analytics(all_df, latest_df) -> None:
             f'<div style="font-family:Roboto Mono,monospace;font-size:8.5px;'
             f'color:{OB["text_dim"]};padding:4px 0 8px;">NO PERSISTENT ALERTS — ALL SIGNALS GREEN OR SINGLE-SCAN</div>',
             unsafe_allow_html=True)
+
+
+# ── Analytics panel ───────────────────────────────────────────────────────────
+def render_analytics(all_df, latest_df) -> None:
+    st.markdown(section_label("COMPOSITE ANALYTICS"), unsafe_allow_html=True)
+    streaks = _compute_streaks(all_df)
+
+    _chart_score_history(all_df)
+
+    col1, col2 = st.columns(2)
+    with col1:
+        _chart_category_radar(latest_df)
+    with col2:
+        _chart_score_attribution(latest_df)
+
+    _render_osint_divergence_panel(latest_df)
+
+    st.markdown("<div style='margin-top:14px;'></div>", unsafe_allow_html=True)
+    col_a, col_b = st.columns(2)
+    with col_a:
+        _chart_signal_distribution(all_df)
+    with col_b:
+        _render_category_trend_table(all_df, latest_df)
+
+    _render_streak_leaderboard(streaks, latest_df)
 
 
 # ── Movers panel ─────────────────────────────────────────────────────────────
@@ -1730,6 +1784,118 @@ def render_movers(deltas: dict, latest_df) -> None:
             st.markdown(_html(html), unsafe_allow_html=True)
 
 
+# ── Pattern detection (pure — no Streamlit calls) ────────────────────────────
+def _detect_patterns(
+    lookup: dict[str, str],
+    red_metrics: list[str],
+    amber_metrics: list[str],
+) -> list[tuple[str, str, str]]:
+    """Return list of (name, color, description) pattern tuples from the current signal state."""
+    patterns: list[tuple[str, str, str]] = []
+
+    # Carry unwind / carry stress
+    usdjpy_sig        = get_signal("USD/JPY (carry proxy)", lookup)
+    sofr_effr_sig     = get_signal("SOFR – EFFR spread", lookup)
+    fed_bs_sig        = get_signal("Fed balance sheet WoW delta", lookup)
+    liquidity_stress  = sofr_effr_sig in ("RED", "AMBER") or fed_bs_sig in ("RED", "AMBER")
+    vix_c_red         = get_signal("VIX curve (M1 vs M2)", lookup) == "RED"
+    curve_red         = get_signal("2s10s yield curve", lookup) == "RED"
+    move_red_c        = get_signal("MOVE (Treasury volatility)", lookup) == "RED"
+    carry_conds       = sum([vix_c_red, curve_red, move_red_c, liquidity_stress])
+    jpy_amb           = any("JPY" in m or "JGB" in m for m in amber_metrics)
+    if usdjpy_sig == "RED" and carry_conds >= 2:
+        patterns.append(("CARRY UNWIND", OB["red"],
+            "Active JPY carry unwind — USD/JPY below critical support (<140). "
+            "Multi-factor confirmation: 2+ of {VIX RED, 2s10s RED, MOVE RED, liquidity stress}. "
+            "Watch Nikkei for forced liquidation cascade. Cross-asset correlation risk elevated — "
+            "EM equities and credit reprice sharply when JPY carry reverses."))
+    elif jpy_amb:
+        patterns.append(("CARRY STRESS", OB["amber"],
+            "JGB / JPY stress accumulating. BOJ policy normalisation creating structural "
+            "headwind for the global carry trade. Monitor USD/JPY 140 as tripwire."))
+
+    # Breadth deterioration
+    if any("breadth" in m.lower() for m in red_metrics):
+        patterns.append(("BREADTH DETERIORATION", OB["red"],
+            "Market leadership narrowing — equal-weight underperforming cap-weight. "
+            "Historically precedes index-level corrections of 5–15% within 6 weeks. "
+            "Watch ARKK/QQQ divergence as risk appetite proxy."))
+
+    # Credit stress cluster
+    credit_stress = sum(1 for m in red_metrics + amber_metrics
+                        if any(x in m for x in ["OAS", "spread", "credit"]))
+    if credit_stress >= 3:
+        patterns.append(("CREDIT STRESS CLUSTER", OB["red"],
+            f"{credit_stress} credit metrics in alert. HY/IG spread widening signals "
+            "deteriorating issuer quality and/or risk-off positioning. "
+            "Fallen-angel cliff (BBB OAS) warrants close monitoring."))
+    elif credit_stress >= 1:
+        patterns.append(("CREDIT CAUTION", OB["amber"],
+            "Select credit spreads elevated. Not systemic yet, but widen further and "
+            "funding markets will reprice. Watch CP-TBill spread for bank funding stress."))
+
+    # Funding / reserve scarcity
+    funding_stress = any(get_signal(m, lookup) in ("RED", "AMBER")
+                         for m in CATEGORIES["FUNDING PLUMBING"])
+    reserves_sig = get_signal("Bank reserves (WRESBAL)", lookup)
+    if reserves_sig == "RED":
+        patterns.append(("RESERVE SCARCITY", OB["red"],
+            "Bank reserves below post-BTFP scarcity threshold (<$3.0T). "
+            "Overnight funding markets vulnerable to rate spikes. SRF activation possible."))
+    elif funding_stress:
+        patterns.append(("FUNDING PRESSURE", OB["amber"],
+            "Funding plumbing showing early-stage stress. SOFR-EFFR or RRP anomalies "
+            "suggest balance-sheet constraints. Watch for repo rate spikes intraday."))
+
+    # Vol / tail hedging
+    if any(m in red_metrics for m in ["SPX skew slope", "VVIX (vol-of-VIX)", "SKEW (tail risk)"]):
+        patterns.append(("VOL HEDGING DEMAND", OB["red"],
+            "Tail hedging demand elevated — skew / VVIX at stress levels. "
+            "Suggests institutional positioning for a large down-move. "
+            "Options dealers may be short gamma; gaps and intraday moves will be amplified."))
+
+    # BDI + withholding tax confluence
+    bdi_sig = get_signal("Baltic Dry Index (BDI)", lookup)
+    tax_sig = get_signal("Withheld tax receipts WoW%", lookup)
+    if bdi_sig == "RED" and tax_sig in ("RED", "AMBER"):
+        patterns.append(("GLOBAL DEMAND CONTRACTION", OB["red"],
+            "Baltic Dry collapse + withholding tax weakness = simultaneous goods demand "
+            "and employment income contraction. Historically precedes GDP recession "
+            "confirmation by 1-2 quarters."))
+
+    # Google Trends retail stress
+    if get_signal("Google Trends stress signal", lookup) in ("RED", "AMBER"):
+        patterns.append(("RETAIL STRESS SEARCH SPIKE", OB["amber"],
+            "Google search interest for financial stress terms elevated vs 52-week baseline. "
+            "SVB 2023: 'bank run' spiked 4 days before collapse. Monitor for institution-specific "
+            "search clustering."))
+
+    # BTC funding + VVIX leverage unwind
+    if (get_signal("BTC perp funding rate", lookup) in ("RED", "AMBER") and
+            get_signal("VVIX (vol-of-VIX)", lookup) in ("RED", "AMBER")):
+        patterns.append(("LEVERAGE UNWIND SIGNAL", OB["amber"],
+            "BTC perp funding anomaly + elevated VVIX = crowded leverage unwinding across "
+            "risk assets simultaneously. Crypto perp funding historically leads equity vol "
+            "spikes by 12-48 hours."))
+
+    # EDGAR going concern + HY OAS
+    if (get_signal("SEC going concern filings (30d)", lookup) in ("RED", "AMBER") and
+            get_signal("HY OAS", lookup) in ("RED", "AMBER")):
+        patterns.append(("CREDIT DETERIORATION BROADENING", OB["red"],
+            "Going concern filings clustering simultaneously with HY spread widening = "
+            "credit stress moving from market pricing into actual corporate distress. "
+            "Fallen-angel and default cycle risk elevated."))
+
+    # Withholding tax employment lead
+    if tax_sig == "RED":
+        patterns.append(("EMPLOYMENT INCOME CONTRACTION", OB["red"],
+            "Withheld income/employment taxes running materially below prior period. "
+            "This data leads official BLS payrolls by 2-3 weeks — potential negative "
+            "payrolls surprise. Fed forward guidance may need repricing."))
+
+    return patterns
+
+
 # ── Analysis (SITREP) ─────────────────────────────────────────────────────────
 def render_analysis(latest_df, counts, deltas: dict | None = None, weighted_score=None) -> None:
     deltas = deltas or {}
@@ -1751,113 +1917,11 @@ def render_analysis(latest_df, counts, deltas: dict | None = None, weighted_scor
     total   = red_n + amber_n + counts.get("GREEN", 0)
     score   = weighted_score if weighted_score is not None else int((red_n * 100 + amber_n * 45) / max(total, 1))
 
-    if score >= 55:   threat_lvl, threat_col = "CRITICAL",  OB["red"]
-    elif score >= 30: threat_lvl, threat_col = "ELEVATED",  OB["amber"]
-    elif score >= 10: threat_lvl, threat_col = "MODERATE",  OB["amber"]
-    else:             threat_lvl, threat_col = "NOMINAL",   OB["green"]
+    threat_lvl, threat_col = next(
+        (lbl, OB[col]) for thr, lbl, col in SCORE_THRESHOLDS if score >= thr
+    )
 
-    # ── Pattern detection ──────────────────────────────────────────────────
-    patterns = []
-
-    usdjpy_sig   = get_signal("USD/JPY (carry proxy)", lookup)
-    sofr_effr_sig = get_signal("SOFR – EFFR spread", lookup)
-    fed_bs_sig    = get_signal("Fed balance sheet WoW delta", lookup)
-    liquidity_stress = sofr_effr_sig in ("RED", "AMBER") or fed_bs_sig in ("RED", "AMBER")
-    vix_c_red    = get_signal("VIX curve (M1 vs M2)", lookup) == "RED"
-    curve_red    = get_signal("2s10s yield curve", lookup) == "RED"
-    move_red_c   = get_signal("MOVE (Treasury volatility)", lookup) == "RED"
-    carry_conds  = sum([vix_c_red, curve_red, move_red_c, liquidity_stress])
-    jpy_amb      = any("JPY" in m or "JGB" in m for m in amber_metrics)
-    if usdjpy_sig == "RED" and carry_conds >= 2:
-        patterns.append(("CARRY UNWIND", OB["red"],
-            "Active JPY carry unwind — USD/JPY below critical support (<140). "
-            "Multi-factor confirmation: 2+ of {VIX RED, 2s10s RED, MOVE RED, liquidity stress}. "
-            "Watch Nikkei for forced liquidation cascade. Cross-asset correlation risk elevated — "
-            "EM equities and credit reprice sharply when JPY carry reverses."))
-    elif jpy_amb:
-        patterns.append(("CARRY STRESS", OB["amber"],
-            "JGB / JPY stress accumulating. BOJ policy normalisation creating structural "
-            "headwind for the global carry trade. Monitor USD/JPY 140 as tripwire."))
-
-    breadth_red = any("breadth" in m.lower() for m in red_metrics)
-    if breadth_red:
-        patterns.append(("BREADTH DETERIORATION", OB["red"],
-            "Market leadership narrowing — equal-weight underperforming cap-weight. "
-            "Historically precedes index-level corrections of 5–15% within 6 weeks. "
-            "Watch ARKK/QQQ divergence as risk appetite proxy."))
-
-    credit_stress = sum(1 for m in red_metrics + amber_metrics
-                        if any(x in m for x in ["OAS", "spread", "credit"]))
-    if credit_stress >= 3:
-        patterns.append(("CREDIT STRESS CLUSTER", OB["red"],
-            f"{credit_stress} credit metrics in alert. HY/IG spread widening signals "
-            "deteriorating issuer quality and/or risk-off positioning. "
-            "Fallen-angel cliff (BBB OAS) warrants close monitoring."))
-    elif credit_stress >= 1:
-        patterns.append(("CREDIT CAUTION", OB["amber"],
-            "Select credit spreads elevated. Not systemic yet, but widen further and "
-            "funding markets will reprice. Watch CP-TBill spread for bank funding stress."))
-
-    funding_stress = any(get_signal(m, lookup) in ("RED","AMBER")
-                         for m in CATEGORIES["FUNDING PLUMBING"])
-    reserves_sig = get_signal("Bank reserves (WRESBAL)", lookup)
-    if reserves_sig == "RED":
-        patterns.append(("RESERVE SCARCITY", OB["red"],
-            "Bank reserves below post-BTFP scarcity threshold (<$3.0T). "
-            "Overnight funding markets vulnerable to rate spikes. SRF activation possible."))
-    elif funding_stress:
-        patterns.append(("FUNDING PRESSURE", OB["amber"],
-            "Funding plumbing showing early-stage stress. SOFR-EFFR or RRP anomalies "
-            "suggest balance-sheet constraints. Watch for repo rate spikes intraday."))
-
-    vol_red = any(m in red_metrics for m in ["SPX skew slope", "VVIX (vol-of-VIX)", "SKEW (tail risk)"])
-    if vol_red:
-        patterns.append(("VOL HEDGING DEMAND", OB["red"],
-            "Tail hedging demand elevated — skew / VVIX at stress levels. "
-            "Suggests institutional positioning for a large down-move. "
-            "Options dealers may be short gamma; gaps and intraday moves will be amplified."))
-
-    # BDI + withholding tax confluence
-    bdi_sig = get_signal("Baltic Dry Index (BDI)", lookup)
-    tax_sig = get_signal("Withheld tax receipts WoW%", lookup)
-    if bdi_sig == "RED" and tax_sig in ("RED", "AMBER"):
-        patterns.append(("GLOBAL DEMAND CONTRACTION", OB["red"],
-            "Baltic Dry collapse + withholding tax weakness = simultaneous goods demand "
-            "and employment income contraction. Historically precedes GDP recession "
-            "confirmation by 1-2 quarters."))
-
-    # Google Trends bank stress
-    gt_sig = get_signal("Google Trends stress signal", lookup)
-    if gt_sig in ("RED", "AMBER"):
-        patterns.append(("RETAIL STRESS SEARCH SPIKE", OB["amber"],
-            "Google search interest for financial stress terms elevated vs 52-week baseline. "
-            "SVB 2023: 'bank run' spiked 4 days before collapse. Monitor for institution-specific "
-            "search clustering."))
-
-    # BTC funding + equity vol confluence
-    btc_sig = get_signal("BTC perp funding rate", lookup)
-    vvix_sig = get_signal("VVIX (vol-of-VIX)", lookup)
-    if btc_sig in ("RED", "AMBER") and vvix_sig in ("RED", "AMBER"):
-        patterns.append(("LEVERAGE UNWIND SIGNAL", OB["amber"],
-            "BTC perp funding anomaly + elevated VVIX = crowded leverage unwinding across "
-            "risk assets simultaneously. Crypto perp funding historically leads equity vol "
-            "spikes by 12-48 hours."))
-
-    # EDGAR + HY credit
-    gc_sig  = get_signal("SEC going concern filings (30d)", lookup)
-    hy_sig2 = get_signal("HY OAS", lookup)
-    if gc_sig in ("RED", "AMBER") and hy_sig2 in ("RED", "AMBER"):
-        patterns.append(("CREDIT DETERIORATION BROADENING", OB["red"],
-            "Going concern filings clustering simultaneously with HY spread widening = "
-            "credit stress moving from market pricing into actual corporate distress. "
-            "Fallen-angel and default cycle risk elevated."))
-
-    # Withholding tax lead
-    if tax_sig == "RED":
-        patterns.append(("EMPLOYMENT INCOME CONTRACTION", OB["red"],
-            "Withheld income/employment taxes running materially below prior period. "
-            "This data leads official BLS payrolls by 2-3 weeks — potential negative "
-            "payrolls surprise. Fed forward guidance may need repricing."))
+    patterns = _detect_patterns(lookup, red_metrics, amber_metrics)
 
     # ── Render ────────────────────────────────────────────────────────────────
     st.markdown(section_label("SITREP — SITUATION REPORT"), unsafe_allow_html=True)
@@ -1992,8 +2056,7 @@ def render_analysis(latest_df, counts, deltas: dict | None = None, weighted_scor
 
     # ── SITREP text export ────────────────────────────────────────────────────
     st.markdown(section_label("EXPORT SITREP"), unsafe_allow_html=True)
-    from datetime import date as _date
-    today_str = str(_date.today())
+    today_str = str(date.today())
     active_patterns_txt = "\n".join(
         f"  [{label}] {desc[:120]}" for label, _, desc in patterns
     ) if patterns else "  None detected."
@@ -2068,7 +2131,7 @@ def _compute_sitrep_confidence() -> tuple[str, str, list[str]]:
 # ── SEC financial data helpers ────────────────────────────────────────────────
 def _load_sec_financials(ticker: str = "GME", limit: int = 16):
     """Return (filings list, financials map) from sec_filings + sec_financials tables."""
-    db_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "marketwatcher.db")
+    db_path = _DB_PATH
     if not os.path.exists(db_path):
         return [], {}
     try:
@@ -2556,10 +2619,6 @@ def render_table(latest_df) -> None:
 
 # ── Gameshire Bingo auto-check engine ────────────────────────────────────────
 
-_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "marketwatcher.db")
-_TRIGGERS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                              "data", "bingo_triggers.json")
-
 BINGO_SQUARES = [
     # Row 0
     ("warchest_deploy",   "Warchest deployed\nfor acquisition",         "capital",        "RC puts $1B+ into a single asset or company",                     False),
@@ -2589,7 +2648,7 @@ BINGO_SQUARES = [
     ("burry_shorts_mkt",  "Burry tweets\nmarket top warning",           "macro",          "@michaeljburry bearish post (VADER < -0.5)",                      True),
     ("gme_fintech",       "GME acquires\nfintech/crypto co",            "transformation", "8-K acquisition with 'financial', 'crypto', or 'digital' in name", True),
     ("3_beat_consensus",  "3 straight qtrs\nbeating EPS est.",          "catalyst",       "EPS > analyst estimate 3 qtrs running (Yahoo Finance)",           True),
-    ("store_count_500",   "Store count\ndrops below 500",               "transformation", "Sec filing or press release cites <500 active store locations",    True),
+    ("store_count_500",   "Store count\ndrops below 500",               "transformation", "Sec filing or press release cites <500 active store locations",    False),
     ("btc_150k",          "BTC hits\n$150,000",                         "macro",          "BTC-USD closing price ≥ $150,000 in Yahoo Finance history",       True),
 ]
 # last field: auto_trackable = True/False
@@ -2604,415 +2663,376 @@ def _run_bingo_auto_checks() -> dict:
     Returns {sq_id: {"triggered": bool, "evidence": str, "source": str}}.
     Cached 1 hour.
     """
-    import yfinance as _yf
     results: dict = {}
 
     def _set(sq_id, triggered, evidence, source="auto"):
         results[sq_id] = {"triggered": bool(triggered), "evidence": evidence, "source": source}
 
-    # FREE square — always on
-    _set("FREE", True, "Confirmed. Has been true since 2021.", "manual")
-
-    # ── DB helpers ────────────────────────────────────────────────────────────
     def _db():
         return sqlite3.connect(_DB_PATH) if os.path.exists(_DB_PATH) else None
 
-    def _tbl_exists(con, name):
-        r = con.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name=?", (name,)
-        ).fetchone()
-        return r is not None
+    def _edgar_search(q, forms, startdt="2024-01-01", entity=None):
+        params = {"q": q, "forms": forms, "dateRange": "custom",
+                  "startdt": startdt, "enddt": str(datetime.today().date())}
+        if entity:
+            params["entity"] = entity
+        r = requests.get("https://efts.sec.gov/LATEST/search-index",
+                         params=params, headers={"User-Agent": _USER_AGENT}, timeout=12)
+        return r.json().get("hits", {}).get("hits", []) if r.status_code == 200 else []
 
-    # ── 1. BTC treasury > 20,000 units ───────────────────────────────────────
-    try:
-        con = _db()
-        if con:
-            row = con.execute(
-                "SELECT MAX(CAST(value_raw AS REAL)) FROM sec_financials sf "
-                "JOIN sec_filings fil ON sf.filing_id=fil.filing_id "
-                "WHERE fil.ticker='GME' AND sf.concept='btc_units'"
-            ).fetchone()
-            con.close()
-            units = row[0] if row and row[0] else 0
-            _set("btc_20k", units >= 20000,
-                 f"Max btc_units in DB: {units:,.0f}" if units else "btc_units not found in DB",
-                 "sec_financials")
-    except Exception as e:
-        _set("btc_20k", False, f"DB error: {e}", "sec_financials")
+    # ── individual check functions ────────────────────────────────────────────
 
-    # ── 2. Revenue YoY positive for 2 consecutive quarters ───────────────────
-    try:
-        con = _db()
-        if con:
-            rows = con.execute(
-                "SELECT fil.period_of_report, sf.value_raw "
-                "FROM sec_financials sf "
-                "JOIN sec_filings fil ON sf.filing_id=fil.filing_id "
-                "WHERE fil.ticker='GME' AND sf.concept='revenue' AND fil.form_type='10-Q' "
-                "ORDER BY fil.period_of_report"
-            ).fetchall()
-            con.close()
-            if len(rows) >= 6:
-                # Compare each quarter to same quarter 4 back
-                positives = 0
-                for i in range(4, len(rows)):
-                    cur = float(rows[i][1] or 0)
-                    yr  = float(rows[i-4][1] or 0)
-                    if cur > yr:
-                        positives += 1
-                    else:
-                        positives = 0
-                triggered = positives >= 2
-                latest_rev   = float(rows[-1][1] or 0) / 1e9
-                prior_yr_rev = float(rows[-5][1] or 0) / 1e9
-                yoy = (latest_rev - prior_yr_rev) / prior_yr_rev * 100 if prior_yr_rev else 0
-                _set("revenue_yoy_pos", triggered,
-                     f"Latest QtrRevenue ${latest_rev:.2f}B vs YoY ${prior_yr_rev:.2f}B ({yoy:+.1f}%) — {positives} consecutive positive",
+    def _chk_btc_20k():
+        try:
+            con = _db()
+            if con:
+                row = con.execute(
+                    "SELECT MAX(CAST(value_raw AS REAL)) FROM sec_financials sf "
+                    "JOIN sec_filings fil ON sf.filing_id=fil.filing_id "
+                    "WHERE fil.ticker='GME' AND sf.concept='btc_units'"
+                ).fetchone()
+                con.close()
+                units = row[0] if row and row[0] else 0
+                _set("btc_20k", units >= 20000,
+                     f"Max btc_units in DB: {units:,.0f}" if units else "btc_units not found in DB",
                      "sec_financials")
-    except Exception as e:
-        _set("revenue_yoy_pos", False, f"DB error: {e}", "sec_financials")
+        except Exception as e:
+            _set("btc_20k", False, f"DB error: {e}", "sec_financials")
 
-    # ── 3. Share buyback: shares outstanding decreased >5M QoQ ───────────────
-    try:
-        con = _db()
-        if con:
-            rows = con.execute(
-                "SELECT fil.period_of_report, sf.value_raw "
-                "FROM sec_financials sf "
-                "JOIN sec_filings fil ON sf.filing_id=fil.filing_id "
-                "WHERE fil.ticker='GME' AND sf.concept='shares_outstanding' "
-                "ORDER BY fil.period_of_report"
-            ).fetchall()
-            con.close()
-            if len(rows) >= 2:
-                first = float(rows[0][1] or 0)
-                last  = float(rows[-1][1] or 0)
-                delta = first - last   # positive = shares retired
-                triggered = delta > 5_000_000
-                _set("buyback_500m", triggered,
-                     f"Shares: {first/1e6:.1f}M → {last/1e6:.1f}M (Δ{delta/1e6:+.1f}M). Buyback needs >5M reduction.",
-                     "sec_financials")
-    except Exception as e:
-        _set("buyback_500m", False, f"DB error: {e}", "sec_financials")
+    def _chk_revenue_yoy_pos():
+        try:
+            con = _db()
+            if con:
+                rows = con.execute(
+                    "SELECT fil.period_of_report, sf.value_raw "
+                    "FROM sec_financials sf "
+                    "JOIN sec_filings fil ON sf.filing_id=fil.filing_id "
+                    "WHERE fil.ticker='GME' AND sf.concept='revenue' AND fil.form_type='10-Q' "
+                    "ORDER BY fil.period_of_report"
+                ).fetchall()
+                con.close()
+                if len(rows) >= 6:
+                    positives = 0
+                    for i in range(4, len(rows)):
+                        cur = float(rows[i][1] or 0)
+                        yr  = float(rows[i-4][1] or 0)
+                        if cur > yr:
+                            positives += 1
+                        else:
+                            positives = 0
+                    triggered = positives >= 2
+                    latest_rev   = float(rows[-1][1] or 0) / 1e9
+                    prior_yr_rev = float(rows[-5][1] or 0) / 1e9
+                    yoy = (latest_rev - prior_yr_rev) / prior_yr_rev * 100 if prior_yr_rev else 0
+                    _set("revenue_yoy_pos", triggered,
+                         f"Latest QtrRevenue ${latest_rev:.2f}B vs YoY ${prior_yr_rev:.2f}B ({yoy:+.1f}%) — {positives} consecutive positive",
+                         "sec_financials")
+        except Exception as e:
+            _set("revenue_yoy_pos", False, f"DB error: {e}", "sec_financials")
 
-    # ── 4. DFV / RoaringKitty new posts in tweet_watch ───────────────────────
-    try:
-        con = _db()
-        if con and _tbl_exists(con, "tweet_watch"):
-            rows = con.execute(
-                "SELECT author, text, posted_at FROM tweet_watch "
-                "WHERE author='TheRoaringKitty' ORDER BY fetched_at DESC LIMIT 5"
-            ).fetchall()
-            con.close()
-            triggered = len(rows) > 0
-            sample = rows[0][1][:80] if rows else "No posts found"
-            _set("dfv_returns", triggered,
-                 f"{len(rows)} post(s) in tweet_watch: \"{sample}\"",
-                 "tweet_watch")
-        else:
-            if con: con.close()
-            _set("dfv_returns", False, "tweet_watch table empty — run market_dashboard.py to populate", "tweet_watch")
-    except Exception as e:
-        _set("dfv_returns", False, f"DB error: {e}", "tweet_watch")
+    def _chk_buyback_500m():
+        try:
+            con = _db()
+            if con:
+                rows = con.execute(
+                    "SELECT fil.period_of_report, sf.value_raw "
+                    "FROM sec_financials sf "
+                    "JOIN sec_filings fil ON sf.filing_id=fil.filing_id "
+                    "WHERE fil.ticker='GME' AND sf.concept='shares_outstanding' "
+                    "ORDER BY fil.period_of_report"
+                ).fetchall()
+                con.close()
+                if len(rows) >= 2:
+                    first = float(rows[0][1] or 0)
+                    last  = float(rows[-1][1] or 0)
+                    delta = first - last
+                    triggered = delta > 5_000_000
+                    _set("buyback_500m", triggered,
+                         f"Shares: {first/1e6:.1f}M → {last/1e6:.1f}M (Δ{delta/1e6:+.1f}M). Buyback needs >5M reduction.",
+                         "sec_financials")
+        except Exception as e:
+            _set("buyback_500m", False, f"DB error: {e}", "sec_financials")
 
-    # ── 5. RC tweet + same-day GME >15% ──────────────────────────────────────
-    try:
-        import email.utils as _eu
-        con = _db()
-        rc_dates = []
-        if con and _tbl_exists(con, "tweet_watch"):
-            rows = con.execute(
-                "SELECT posted_at FROM tweet_watch WHERE author='ryancohen'"
-            ).fetchall()
-            con.close()
-            for (pa,) in rows:
+    def _chk_dfv_returns():
+        try:
+            con = _db()
+            if con and _has_table(con, "tweet_watch"):
+                rows = con.execute(
+                    "SELECT author, text, posted_at FROM tweet_watch "
+                    "WHERE author='TheRoaringKitty' ORDER BY fetched_at DESC LIMIT 5"
+                ).fetchall()
+                con.close()
+                triggered = len(rows) > 0
+                sample = rows[0][1][:80] if rows else "No posts found"
+                _set("dfv_returns", triggered,
+                     f"{len(rows)} post(s) in tweet_watch: \"{sample}\"", "tweet_watch")
+            else:
+                if con: con.close()
+                _set("dfv_returns", False,
+                     "tweet_watch table empty — run market_dashboard.py to populate", "tweet_watch")
+        except Exception as e:
+            _set("dfv_returns", False, f"DB error: {e}", "tweet_watch")
+
+    def _chk_rc_tweet_15pct():
+        try:
+            con = _db()
+            rc_dates = []
+            if con and _has_table(con, "tweet_watch"):
+                rows = con.execute(
+                    "SELECT posted_at FROM tweet_watch WHERE author='ryancohen'"
+                ).fetchall()
+                con.close()
+                for (pa,) in rows:
+                    try:
+                        rc_dates.append(email.utils.parsedate_to_datetime(pa).date())
+                    except Exception:
+                        pass
+            elif con:
+                con.close()
+            triggered = False
+            evidence  = f"{len(rc_dates)} RC posts found in tweet_watch"
+            if rc_dates:
                 try:
-                    rc_dates.append(_eu.parsedate_to_datetime(pa).date())
-                except Exception:
-                    pass
-        elif con:
-            con.close()
-        triggered = False
-        evidence  = f"{len(rc_dates)} RC posts found in tweet_watch"
-        if rc_dates:
-            try:
-                h = _yf.Ticker("GME").history(start="2024-01-01", auto_adjust=False)
-                h["ret"] = h["Close"].pct_change() * 100
-                for d in rc_dates:
-                    dts = str(d)
-                    match = h[h.index.date == d]
-                    if not match.empty and float(match["ret"].iloc[0]) >= 15:
-                        triggered = True
-                        evidence  = f"RC posted {d}; GME +{float(match['ret'].iloc[0]):.1f}% that day"
+                    h = _yf.Ticker("GME").history(start="2024-01-01", auto_adjust=False)
+                    h["ret"] = h["Close"].pct_change() * 100
+                    for d in rc_dates:
+                        match = h[h.index.date == d]
+                        if not match.empty and float(match["ret"].iloc[0]) >= 15:
+                            triggered = True
+                            evidence  = f"RC posted {d}; GME +{float(match['ret'].iloc[0]):.1f}% that day"
+                            break
+                    if not triggered:
+                        evidence = f"{len(rc_dates)} RC posts — no single day >15% match found yet"
+                except Exception as e:
+                    evidence = f"RC posts found; Yahoo check failed: {e}"
+            _set("rc_tweet_15pct", triggered, evidence, "tweet_watch+Yahoo")
+        except Exception as e:
+            _set("rc_tweet_15pct", False, f"Error: {e}", "tweet_watch+Yahoo")
+
+    def _chk_burry_loads_gme():
+        try:
+            hits = _edgar_search('"GameStop" "Scion"', "13F-HR")
+            triggered = len(hits) > 0
+            evidence  = (f"{len(hits)} Scion 13F filing(s) mentioning GameStop found in EDGAR"
+                         if hits else "No Scion 13F with GME found in EDGAR")
+            _set("burry_loads_gme", triggered, evidence, "EDGAR EFTS")
+        except Exception as e:
+            _set("burry_loads_gme", False, f"EDGAR error: {e}", "EDGAR EFTS")
+
+    def _chk_institutional_13g():
+        try:
+            hits = _edgar_search('"GameStop"', "SC 13G,SC 13D")
+            triggered = len(hits) > 0
+            filers = list({h.get("_source", {}).get("entity_name", "")
+                           for h in hits[:5] if h.get("_source", {}).get("entity_name")})
+            evidence = (f"{len(hits)} 13G/13D filing(s) on GME since 2024. Filers: {', '.join(filers[:3])}"
+                        if hits else "No 13G/13D on GME found since 2024")
+            _set("institutional_13g", triggered, evidence, "EDGAR EFTS")
+        except Exception as e:
+            _set("institutional_13g", False, f"EDGAR error: {e}", "EDGAR EFTS")
+
+    def _chk_gme_acquires():
+        try:
+            hits = _edgar_search('"acquisition" OR "merger" OR "definitive agreement"',
+                                 "8-K", entity="GameStop")
+            triggered = len(hits) > 0
+            evidence  = (f"{len(hits)} GME 8-K(s) with acquisition language found"
+                         if hits else "No GME acquisition 8-K found")
+            _set("gme_acquires", triggered, evidence, "EDGAR EFTS")
+        except Exception as e:
+            _set("gme_acquires", False, f"EDGAR error: {e}", "EDGAR EFTS")
+
+    def _chk_gme_fintech():
+        try:
+            hits = _edgar_search('"acquisition" "financial" OR "crypto" OR "digital assets"',
+                                 "8-K", entity="GameStop")
+            triggered = len(hits) > 0
+            evidence  = (f"{len(hits)} GME 8-K(s) with fintech/crypto acquisition language"
+                         if hits else "No fintech/crypto acquisition 8-K found")
+            _set("gme_fintech", triggered, evidence, "EDGAR EFTS")
+        except Exception as e:
+            _set("gme_fintech", False, f"EDGAR error: {e}", "EDGAR EFTS")
+
+    def _chk_holding_co():
+        try:
+            hits = _edgar_search('"holding company" OR "restructuring" OR "investment company"',
+                                 "8-K", entity="GameStop")
+            triggered = len(hits) > 0
+            evidence  = (f"{len(hits)} GME 8-K(s) with holding company / restructuring language"
+                         if hits else "No restructuring 8-K found")
+            _set("holding_co", triggered, evidence, "EDGAR EFTS")
+        except Exception as e:
+            _set("holding_co", False, f"EDGAR error: {e}", "EDGAR EFTS")
+
+    def _chk_rc_capital_sec():
+        try:
+            r = requests.get(
+                "https://efts.sec.gov/LATEST/search-index",
+                params={"q": '"Ryan Cohen" OR "RC Capital"', "forms": "ADV"},
+                headers={"User-Agent": _USER_AGENT}, timeout=12,
+            )
+            hits = r.json().get("hits", {}).get("hits", []) if r.status_code == 200 else []
+            triggered = len(hits) > 0
+            evidence  = (f"{len(hits)} ADV filing(s) for RC Capital / Ryan Cohen on EDGAR"
+                         if hits else "No RC Capital ADV filing found")
+            _set("rc_capital_sec", triggered, evidence, "EDGAR EFTS")
+        except Exception as e:
+            _set("rc_capital_sec", False, f"EDGAR error: {e}", "EDGAR EFTS")
+
+    def _chk_new_biz_unit():
+        try:
+            hits = _edgar_search('"new business" OR "new segment" OR "digital" OR "financial services"',
+                                 "8-K", startdt="2025-01-01", entity="GameStop")
+            triggered = len(hits) > 0
+            evidence  = (f"{len(hits)} GME 8-K(s) since 2025 with new business language"
+                         if hits else "No new business 8-K found since 2025")
+            _set("new_biz_unit", triggered, evidence, "EDGAR EFTS")
+        except Exception as e:
+            _set("new_biz_unit", False, f"EDGAR error: {e}", "EDGAR EFTS")
+
+    def _chk_yen_unwind_r2():
+        try:
+            con = _db()
+            if con and _has_table(con, "observations"):
+                rows = con.execute("""
+                    SELECT r.run_date
+                    FROM observations o1
+                    JOIN observations o2 ON o1.run_id = o2.run_id
+                    JOIN runs r ON r.run_id = o1.run_id
+                    JOIN metrics m1 ON m1.metric_id = o1.metric_id
+                    JOIN metrics m2 ON m2.metric_id = o2.metric_id
+                    WHERE m1.name LIKE '%JPY%' AND o1.signal = 'RED'
+                      AND m2.name LIKE '%VIX%' AND o2.signal = 'RED'
+                      AND r.run_date >= '2024-09-01'
+                    ORDER BY r.run_date DESC LIMIT 3
+                """).fetchall()
+                con.close()
+                triggered = len(rows) > 0
+                dates_str = ", ".join(str(r[0]) for r in rows[:3])
+                evidence  = (f"USD/JPY RED + VIX RED on same run: {dates_str}"
+                             if rows else "No co-occurring USD/JPY RED + VIX RED found (post Aug 2024)")
+                _set("yen_unwind_r2", triggered, evidence, "observations DB")
+            else:
+                if con: con.close()
+                _set("yen_unwind_r2", False, "observations table not populated yet", "observations DB")
+        except Exception as e:
+            _set("yen_unwind_r2", False, f"DB error: {e}", "observations DB")
+
+    def _chk_fed_emergency_cut():
+        try:
+            _fr = _Fred(api_key=os.getenv("FRED_API_KEY", "")) if _Fred else None
+            if _fr is None: raise RuntimeError("fredapi unavailable")
+            effr = _fr.get_series("EFFR", observation_start="2024-01-01")
+            delta = effr.diff().dropna()
+            big_cuts = delta[delta <= -0.40]
+            triggered = len(big_cuts) > 0
+            evidence  = (f"EFFR dropped ≥40bps on: {', '.join(str(d.date()) for d in big_cuts.index[:3])}"
+                         if triggered else "No EFFR emergency cut detected since 2024")
+            _set("fed_emergency_cut", triggered, evidence, "FRED EFFR")
+        except Exception as e:
+            _set("fed_emergency_cut", False, f"FRED error: {e}", "FRED EFFR")
+
+    def _chk_short_squeeze():
+        try:
+            h = _yf.Ticker("GME").history(start="2024-01-01", auto_adjust=False)
+            daily_ret = h["Close"].pct_change() * 100
+            big_days  = daily_ret[daily_ret >= 40]
+            triggered = len(big_days) > 0
+            evidence  = (f"GME +40%+ days since 2024: {', '.join(str(d.date()) for d in big_days.index[:3])}"
+                         if triggered else "No GME +40% single-day close since 2024")
+            _set("short_squeeze", triggered, evidence, "Yahoo Finance")
+        except Exception as e:
+            _set("short_squeeze", False, f"Yahoo error: {e}", "Yahoo Finance")
+
+    def _chk_gme_100():
+        try:
+            h = _yf.Ticker("GME").history(start="2024-01-01", auto_adjust=False)
+            highs = h["Close"][h["Close"] >= 100]
+            triggered = len(highs) > 0
+            evidence  = (f"GME closed ≥$100 on: {', '.join(str(d.date()) for d in highs.index[:3])}"
+                         if triggered else f"GME max close since 2024: ${h['Close'].max():.2f}")
+            _set("gme_100", triggered, evidence, "Yahoo Finance")
+        except Exception as e:
+            _set("gme_100", False, f"Yahoo error: {e}", "Yahoo Finance")
+
+    def _chk_btc_150k():
+        try:
+            h = _yf.Ticker("BTC-USD").history(start="2024-01-01", auto_adjust=False)
+            highs = h["Close"][h["Close"] >= 150000]
+            triggered = len(highs) > 0
+            evidence  = (f"BTC closed ≥$150K on: {', '.join(str(d.date()) for d in highs.index[:3])}"
+                         if triggered else f"BTC max close since 2024: ${h['Close'].max():,.0f}")
+            _set("btc_150k", triggered, evidence, "Yahoo Finance")
+        except Exception as e:
+            _set("btc_150k", False, f"Yahoo error: {e}", "Yahoo Finance")
+
+    def _chk_burry_shorts_mkt():
+        try:
+            con = _db()
+            if con and _has_table(con, "tweet_watch"):
+                rows = con.execute(
+                    "SELECT text, vader_score, posted_at FROM tweet_watch "
+                    "WHERE author='michaeljburry' AND vader_score < -0.5 "
+                    "ORDER BY fetched_at DESC LIMIT 3"
+                ).fetchall()
+                con.close()
+                triggered = len(rows) > 0
+                evidence  = (f"{len(rows)} bearish Burry posts (VADER<-0.5): \"{rows[0][0][:70]}\""
+                             if rows else "No bearish Burry posts found in tweet_watch")
+                _set("burry_shorts_mkt", triggered, evidence, "tweet_watch")
+            else:
+                if con: con.close()
+                _set("burry_shorts_mkt", False, "tweet_watch table empty", "tweet_watch")
+        except Exception as e:
+            _set("burry_shorts_mkt", False, f"DB error: {e}", "tweet_watch")
+
+    def _chk_3_beat_consensus():
+        try:
+            h = _yf.Ticker("GME")
+            cal = h.earnings_dates
+            if cal is not None and not cal.empty and "EPS Estimate" in cal.columns:
+                cal = cal.dropna(subset=["EPS Estimate", "Reported EPS"])
+                cal["beat"] = cal["Reported EPS"] > cal["EPS Estimate"]
+                recent = cal.sort_index(ascending=False).head(6)
+                consec = 0
+                for beat in recent["beat"]:
+                    if beat:
+                        consec += 1
+                    else:
                         break
-                if not triggered:
-                    evidence = f"{len(rc_dates)} RC posts — no single day >15% match found yet"
-            except Exception as e:
-                evidence = f"RC posts found; Yahoo check failed: {e}"
-        _set("rc_tweet_15pct", triggered, evidence, "tweet_watch+Yahoo")
-    except Exception as e:
-        _set("rc_tweet_15pct", False, f"Error: {e}", "tweet_watch+Yahoo")
+                triggered = consec >= 3
+                evidence  = (f"{consec} consecutive EPS beats (need 3). "
+                             f"Recent: {recent['Reported EPS'].head(3).tolist()} "
+                             f"vs est {recent['EPS Estimate'].head(3).tolist()}")
+            else:
+                triggered = False
+                evidence  = "Earnings estimate data unavailable via Yahoo"
+            _set("3_beat_consensus", triggered, evidence, "Yahoo Finance")
+        except Exception as e:
+            _set("3_beat_consensus", False, f"Yahoo error: {e}", "Yahoo Finance")
 
-    # ── 6. Burry Scion 13F lists GME ─────────────────────────────────────────
-    try:
-        r = __import__("requests").get(
-            "https://efts.sec.gov/LATEST/search-index",
-            params={"q": '"GameStop" "Scion"', "forms": "13F-HR", "dateRange": "custom",
-                    "startdt": "2024-01-01", "enddt": str(datetime.today().date())},
-            headers={"User-Agent": _USER_AGENT},
-            timeout=12,
-        )
-        hits = r.json().get("hits", {}).get("hits", []) if r.status_code == 200 else []
-        triggered = len(hits) > 0
-        evidence  = f"{len(hits)} Scion 13F filing(s) mentioning GameStop found in EDGAR" if hits else "No Scion 13F with GME found in EDGAR"
-        _set("burry_loads_gme", triggered, evidence, "EDGAR EFTS")
-    except Exception as e:
-        _set("burry_loads_gme", False, f"EDGAR error: {e}", "EDGAR EFTS")
+    # ── dispatch ──────────────────────────────────────────────────────────────
+    _set("FREE", True, "Confirmed. Has been true since 2021.", "manual")
 
-    # ── 7. Institutional 13G/13D on GME ──────────────────────────────────────
-    try:
-        r = __import__("requests").get(
-            "https://efts.sec.gov/LATEST/search-index",
-            params={"q": '"GameStop"', "forms": "SC 13G,SC 13D", "dateRange": "custom",
-                    "startdt": "2024-01-01", "enddt": str(datetime.today().date())},
-            headers={"User-Agent": _USER_AGENT},
-            timeout=12,
-        )
-        hits = r.json().get("hits", {}).get("hits", []) if r.status_code == 200 else []
-        triggered = len(hits) > 0
-        filers = list({h.get("_source", {}).get("entity_name", "") for h in hits[:5] if h.get("_source", {}).get("entity_name")})
-        evidence = f"{len(hits)} 13G/13D filing(s) on GME since 2024. Filers: {', '.join(filers[:3])}" if hits else "No 13G/13D on GME found since 2024"
-        _set("institutional_13g", triggered, evidence, "EDGAR EFTS")
-    except Exception as e:
-        _set("institutional_13g", False, f"EDGAR error: {e}", "EDGAR EFTS")
-
-    # ── 8. GME 8-K acquisition announcement ──────────────────────────────────
-    try:
-        r = __import__("requests").get(
-            "https://efts.sec.gov/LATEST/search-index",
-            params={"q": '"acquisition" OR "merger" OR "definitive agreement"',
-                    "forms": "8-K", "dateRange": "custom",
-                    "startdt": "2024-01-01", "enddt": str(datetime.today().date()),
-                    "entity": "GameStop"},
-            headers={"User-Agent": _USER_AGENT},
-            timeout=12,
-        )
-        hits = r.json().get("hits", {}).get("hits", []) if r.status_code == 200 else []
-        triggered = len(hits) > 0
-        evidence  = f"{len(hits)} GME 8-K(s) with acquisition language found" if hits else "No GME acquisition 8-K found"
-        _set("gme_acquires", triggered, evidence, "EDGAR EFTS")
-    except Exception as e:
-        _set("gme_acquires", False, f"EDGAR error: {e}", "EDGAR EFTS")
-
-    # ── 9. GME fintech/crypto acquisition 8-K ────────────────────────────────
-    try:
-        r = __import__("requests").get(
-            "https://efts.sec.gov/LATEST/search-index",
-            params={"q": '"acquisition" "financial" OR "crypto" OR "digital assets"',
-                    "forms": "8-K", "entity": "GameStop",
-                    "dateRange": "custom",
-                    "startdt": "2024-01-01", "enddt": str(datetime.today().date())},
-            headers={"User-Agent": _USER_AGENT},
-            timeout=12,
-        )
-        hits = r.json().get("hits", {}).get("hits", []) if r.status_code == 200 else []
-        triggered = len(hits) > 0
-        evidence  = f"{len(hits)} GME 8-K(s) with fintech/crypto acquisition language" if hits else "No fintech/crypto acquisition 8-K found"
-        _set("gme_fintech", triggered, evidence, "EDGAR EFTS")
-    except Exception as e:
-        _set("gme_fintech", False, f"EDGAR error: {e}", "EDGAR EFTS")
-
-    # ── 10. Holding company / restructuring 8-K ──────────────────────────────
-    try:
-        r = __import__("requests").get(
-            "https://efts.sec.gov/LATEST/search-index",
-            params={"q": '"holding company" OR "restructuring" OR "investment company"',
-                    "forms": "8-K", "entity": "GameStop",
-                    "dateRange": "custom",
-                    "startdt": "2024-01-01", "enddt": str(datetime.today().date())},
-            headers={"User-Agent": _USER_AGENT},
-            timeout=12,
-        )
-        hits = r.json().get("hits", {}).get("hits", []) if r.status_code == 200 else []
-        triggered = len(hits) > 0
-        evidence  = f"{len(hits)} GME 8-K(s) with holding company / restructuring language" if hits else "No restructuring 8-K found"
-        _set("holding_co", triggered, evidence, "EDGAR EFTS")
-    except Exception as e:
-        _set("holding_co", False, f"EDGAR error: {e}", "EDGAR EFTS")
-
-    # ── 11. RC Capital Mgmt / investment adviser search ───────────────────────
-    try:
-        r = __import__("requests").get(
-            "https://efts.sec.gov/LATEST/search-index",
-            params={"q": '"Ryan Cohen" OR "RC Capital"', "forms": "ADV"},
-            headers={"User-Agent": _USER_AGENT},
-            timeout=12,
-        )
-        hits = r.json().get("hits", {}).get("hits", []) if r.status_code == 200 else []
-        triggered = len(hits) > 0
-        evidence  = f"{len(hits)} ADV filing(s) for RC Capital / Ryan Cohen on EDGAR" if hits else "No RC Capital ADV filing found"
-        _set("rc_capital_sec", triggered, evidence, "EDGAR EFTS")
-    except Exception as e:
-        _set("rc_capital_sec", False, f"EDGAR error: {e}", "EDGAR EFTS")
-
-    # ── 12. New non-retail business announcement ──────────────────────────────
-    try:
-        r = __import__("requests").get(
-            "https://efts.sec.gov/LATEST/search-index",
-            params={"q": '"new business" OR "new segment" OR "digital" OR "financial services"',
-                    "forms": "8-K", "entity": "GameStop",
-                    "dateRange": "custom",
-                    "startdt": "2025-01-01", "enddt": str(datetime.today().date())},
-            headers={"User-Agent": _USER_AGENT},
-            timeout=12,
-        )
-        hits = r.json().get("hits", {}).get("hits", []) if r.status_code == 200 else []
-        triggered = len(hits) > 0
-        evidence  = f"{len(hits)} GME 8-K(s) since 2025 with new business language" if hits else "No new business 8-K found since 2025"
-        _set("new_biz_unit", triggered, evidence, "EDGAR EFTS")
-    except Exception as e:
-        _set("new_biz_unit", False, f"EDGAR error: {e}", "EDGAR EFTS")
-
-    # ── 13. Yen carry unwind round 2: USD/JPY RED + VIX RED same day ──────────
-    try:
-        con = _db()
-        if con and _tbl_exists(con, "observations"):
-            rows = con.execute("""
-                SELECT r.run_date
-                FROM observations o1
-                JOIN observations o2 ON o1.run_id = o2.run_id
-                JOIN runs r ON r.run_id = o1.run_id
-                JOIN metrics m1 ON m1.metric_id = o1.metric_id
-                JOIN metrics m2 ON m2.metric_id = o2.metric_id
-                WHERE m1.name LIKE '%JPY%' AND o1.signal = 'RED'
-                  AND m2.name LIKE '%VIX%' AND o2.signal = 'RED'
-                  AND r.run_date >= '2024-09-01'
-                ORDER BY r.run_date DESC LIMIT 3
-            """).fetchall()
-            con.close()
-            triggered = len(rows) > 0
-            dates_str = ", ".join(str(r[0]) for r in rows[:3])
-            evidence  = f"USD/JPY RED + VIX RED on same run: {dates_str}" if rows else "No co-occurring USD/JPY RED + VIX RED found (post Aug 2024)"
-            _set("yen_unwind_r2", triggered, evidence, "observations DB")
-        else:
-            if con: con.close()
-            _set("yen_unwind_r2", False, "observations table not populated yet", "observations DB")
-    except Exception as e:
-        _set("yen_unwind_r2", False, f"DB error: {e}", "observations DB")
-
-    # ── 14. Fed emergency cut: EFFR dropped on non-FOMC date ─────────────────
-    try:
-        from fredapi import Fred as _Fred
-        _fr = _Fred(api_key=os.getenv("FRED_API_KEY", ""))
-        effr = _fr.get_series("EFFR", observation_start="2024-01-01")
-        delta = effr.diff().dropna()
-        big_cuts = delta[delta <= -0.40]   # ≥40bps single-day drop = emergency
-        triggered = len(big_cuts) > 0
-        evidence  = f"EFFR dropped ≥40bps on: {', '.join(str(d.date()) for d in big_cuts.index[:3])}" if triggered else "No EFFR emergency cut detected since 2024"
-        _set("fed_emergency_cut", triggered, evidence, "FRED EFFR")
-    except Exception as e:
-        _set("fed_emergency_cut", False, f"FRED error: {e}", "FRED EFFR")
-
-    # ── 15. GME single-day close >+40% ───────────────────────────────────────
-    try:
-        h = _yf.Ticker("GME").history(start="2024-01-01", auto_adjust=False)
-        daily_ret = h["Close"].pct_change() * 100
-        big_days = daily_ret[daily_ret >= 40]
-        triggered = len(big_days) > 0
-        evidence  = f"GME +40%+ days since 2024: {', '.join(str(d.date()) for d in big_days.index[:3])}" if triggered else "No GME +40% single-day close since 2024"
-        _set("short_squeeze", triggered, evidence, "Yahoo Finance")
-    except Exception as e:
-        _set("short_squeeze", False, f"Yahoo error: {e}", "Yahoo Finance")
-
-    # ── 16. GME closing price ≥ $100 ─────────────────────────────────────────
-    try:
-        h = _yf.Ticker("GME").history(start="2024-01-01", auto_adjust=False)
-        highs = h["Close"][h["Close"] >= 100]
-        triggered = len(highs) > 0
-        evidence  = f"GME closed ≥$100 on: {', '.join(str(d.date()) for d in highs.index[:3])}" if triggered else f"GME max close since 2024: ${h['Close'].max():.2f}"
-        _set("gme_100", triggered, evidence, "Yahoo Finance")
-    except Exception as e:
-        _set("gme_100", False, f"Yahoo error: {e}", "Yahoo Finance")
-
-    # ── 17. BTC ≥ $150,000 ────────────────────────────────────────────────────
-    try:
-        h = _yf.Ticker("BTC-USD").history(start="2024-01-01", auto_adjust=False)
-        highs = h["Close"][h["Close"] >= 150000]
-        triggered = len(highs) > 0
-        evidence  = f"BTC closed ≥$150K on: {', '.join(str(d.date()) for d in highs.index[:3])}" if triggered else f"BTC max close since 2024: ${h['Close'].max():,.0f}"
-        _set("btc_150k", triggered, evidence, "Yahoo Finance")
-    except Exception as e:
-        _set("btc_150k", False, f"Yahoo error: {e}", "Yahoo Finance")
-
-    # ── 18. Burry bearish tweet ───────────────────────────────────────────────
-    try:
-        con = _db()
-        if con and _tbl_exists(con, "tweet_watch"):
-            rows = con.execute(
-                "SELECT text, vader_score, posted_at FROM tweet_watch "
-                "WHERE author='michaeljburry' AND vader_score < -0.5 "
-                "ORDER BY fetched_at DESC LIMIT 3"
-            ).fetchall()
-            con.close()
-            triggered = len(rows) > 0
-            evidence  = f"{len(rows)} bearish Burry posts (VADER<-0.5): \"{rows[0][0][:70]}\"" if rows else "No bearish Burry posts found in tweet_watch"
-            _set("burry_shorts_mkt", triggered, evidence, "tweet_watch")
-        else:
-            if con: con.close()
-            _set("burry_shorts_mkt", False, "tweet_watch table empty", "tweet_watch")
-    except Exception as e:
-        _set("burry_shorts_mkt", False, f"DB error: {e}", "tweet_watch")
-
-    # ── 19. Store count < 500 (8-K / DEF14A mention) ─────────────────────────
-    try:
-        r = __import__("requests").get(
-            "https://efts.sec.gov/LATEST/search-index",
-            params={"q": '"store locations" OR "store count" OR "retail stores"',
-                    "forms": "10-Q,10-K", "entity": "GameStop",
-                    "dateRange": "custom",
-                    "startdt": "2025-01-01", "enddt": str(datetime.today().date())},
-            headers={"User-Agent": _USER_AGENT},
-            timeout=12,
-        )
-        hits = r.json().get("hits", {}).get("hits", []) if r.status_code == 200 else []
-        # Scan first hit excerpt for a number < 500
-        triggered = False
-        evidence  = "Checking filing text for store count..."
-        if hits:
-            import re as _re
-            for hit in hits[:3]:
-                excerpt = hit.get("_source", {}).get("period_of_report", "")
-                # Best-effort: trigger manually if < 500 stores confirmed
-            triggered = False
-            evidence  = f"Latest filing mentions stores. Auto-confirm requires manual reading — check 10-K store count section."
-        else:
-            evidence  = "No recent GME 10-K/Q with store count language found"
-        _set("store_count_500", triggered, evidence, "EDGAR EFTS")
-    except Exception as e:
-        _set("store_count_500", False, f"EDGAR error: {e}", "EDGAR EFTS")
-
-    # ── 20. EPS beat 3 consecutive quarters ───────────────────────────────────
-    try:
-        h = _yf.Ticker("GME")
-        cal = h.earnings_dates
-        if cal is not None and not cal.empty and "EPS Estimate" in cal.columns:
-            cal = cal.dropna(subset=["EPS Estimate", "Reported EPS"])
-            cal["beat"] = cal["Reported EPS"] > cal["EPS Estimate"]
-            recent = cal.sort_index(ascending=False).head(6)
-            consec = 0
-            for beat in recent["beat"]:
-                if beat:
-                    consec += 1
-                else:
-                    break
-            triggered = consec >= 3
-            evidence  = f"{consec} consecutive EPS beats (need 3). Recent: {recent['Reported EPS'].head(3).tolist()} vs est {recent['EPS Estimate'].head(3).tolist()}"
-        else:
-            triggered = False
-            evidence  = "Earnings estimate data unavailable via Yahoo"
-        _set("3_beat_consensus", triggered, evidence, "Yahoo Finance")
-    except Exception as e:
-        _set("3_beat_consensus", False, f"Yahoo error: {e}", "Yahoo Finance")
+    _chk_btc_20k()
+    _chk_revenue_yoy_pos()
+    _chk_buyback_500m()
+    _chk_dfv_returns()
+    _chk_rc_tweet_15pct()
+    _chk_burry_loads_gme()
+    _chk_institutional_13g()
+    _chk_gme_acquires()
+    _chk_gme_fintech()
+    _chk_holding_co()
+    _chk_rc_capital_sec()
+    _chk_new_biz_unit()
+    _chk_yen_unwind_r2()
+    _chk_fed_emergency_cut()
+    _chk_short_squeeze()
+    _chk_gme_100()
+    _chk_btc_150k()
+    _chk_burry_shorts_mkt()
+    _chk_3_beat_consensus()
 
     return results
 
@@ -3070,22 +3090,6 @@ def render_dfv_alert() -> None:
     )
 
     st.markdown(_html(f"""
-<style>
-@keyframes dfv-pulse {{
-  0%   {{ border-color: #9333ea; box-shadow: 0 0 0px #9333ea44; }}
-  50%  {{ border-color: #c084fc; box-shadow: 0 0 14px #9333ea88; }}
-  100% {{ border-color: #9333ea; box-shadow: 0 0 0px #9333ea44; }}
-}}
-.dfv-alert {{
-  animation: dfv-pulse 2s ease-in-out infinite;
-  background: #0d0818;
-  border: 2px solid #9333ea;
-  border-radius: 6px;
-  padding: 12px 18px;
-  margin-bottom: 12px;
-  font-family: 'Roboto Mono', monospace;
-}}
-</style>
 <div class="dfv-alert">
   <div style="display:flex;align-items:center;gap:12px;margin-bottom:6px;">
     <span style="font-size:18px;">🎮</span>
@@ -3375,93 +3379,29 @@ def render_gameshire_warroom() -> None:
 
 
 # ── Gameshire Bingo (standalone function — also called from warroom sub-tab) ─
-def render_gameshire_bingo() -> None:
-    """Gameshire Hathaway bingo board with auto-check catalyst tracker."""
+_BINGO_CAT_COLOR = {
+    "capital":        OB["accent"],
+    "catalyst":       OB["green"],
+    "macro":          OB["amber"],
+    "meme":           "#c084fc",
+    "transformation": "#f97316",
+}
+_BINGO_CAT_LABEL = {
+    "capital":        "CAPITAL",
+    "catalyst":       "CATALYST",
+    "macro":          "MACRO",
+    "meme":           "MEME",
+    "transformation": "TRANSFORM",
+}
 
-    CAT_COLOR = {
-        "capital":        OB["accent"],
-        "catalyst":       OB["green"],
-        "macro":          OB["amber"],
-        "meme":           "#c084fc",
-        "transformation": "#f97316",
-    }
-    CAT_LABEL = {
-        "capital":        "CAPITAL",
-        "catalyst":       "CATALYST",
-        "macro":          "MACRO",
-        "meme":           "MEME",
-        "transformation": "TRANSFORM",
-    }
 
-    # ── Auto-checks (cached 1 hour) ───────────────────────────────────────────
-    with st.spinner("Running auto-checks…"):
-        auto = _run_bingo_auto_checks()
-
-    # ── Load / update trigger history ─────────────────────────────────────────
-    triggers_hist = _load_bingo_triggers()
-    today_str = datetime.today().strftime("%Y-%m-%d")
-    hist_changed = False
-    for sq_id, res in auto.items():
-        if res["triggered"] and sq_id not in triggers_hist:
-            triggers_hist[sq_id] = {
-                "first_seen": today_str,
-                "evidence":   res["evidence"],
-                "source":     res["source"],
-            }
-            hist_changed = True
-    if hist_changed:
-        _save_bingo_triggers(triggers_hist)
-
-    # ── Session state: seed from auto results ─────────────────────────────────
-    if "bingo_checked" not in st.session_state:
-        st.session_state["bingo_checked"] = {"FREE"}
-    checked: set = st.session_state["bingo_checked"]
-    for sq_id, res in auto.items():
-        if res["triggered"]:
-            checked.add(sq_id)
-    checked.add("FREE")
-    st.session_state["bingo_checked"] = checked
-
-    # ── BINGO line detection ──────────────────────────────────────────────────
-    ids = [[sq[0] for sq in row] for row in BINGO_GRID]
-    all_lines = (
-        [ids[r] for r in range(5)] +
-        [[ids[r][c] for r in range(5)] for c in range(5)] +
-        [[ids[i][i] for i in range(5)]] +
-        [[ids[i][4-i] for i in range(5)]]
-    )
-    bingo_lines = [ln for ln in all_lines if all(s in checked for s in ln)]
-    bingo_count = len(bingo_lines)
-
-    # ── Header ────────────────────────────────────────────────────────────────
-    bingo_flash = (
-        f'<div style="font-family:Roboto Mono,monospace;color:#c084fc;font-size:18px;'
-        f'font-weight:700;margin-top:10px;letter-spacing:4px;">'
-        f'🎯 B I N G O  ×{bingo_count}  —  THESIS CONFIRMED</div>'
-    ) if bingo_count > 0 else ""
-
-    st.markdown(f"""
-<div style="background:{OB['bg_panel']};border:1px solid {OB['border_hi']};
-            border-radius:6px;padding:20px 24px 12px;margin-bottom:16px;">
-  <div style="font-family:'Roboto Mono',monospace;color:{OB['accent_hi']};
-              font-size:22px;font-weight:700;letter-spacing:3px;">
-    GAMESHIRE HATHAWAY BINGO
-  </div>
-  <div style="font-family:'Roboto Mono',monospace;color:{OB['text_dim']};
-              font-size:11px;margin-top:4px;letter-spacing:1px;">
-    RC TRANSFORMATION THESIS TRACKER  —  AUTO-CHECKS EVERY HOUR  —  MANUAL FLAGS FOR UNVERIFIABLE EVENTS
-  </div>
-  {bingo_flash}
-</div>""", unsafe_allow_html=True)
-
-    # ── Catalyst Tracker feed ─────────────────────────────────────────────────
-    triggered_squares = [
-        sq for row in BINGO_GRID for sq in row
-        if sq[0] in checked and sq[0] != "FREE"
-    ]
-    n_auto = sum(1 for sq in triggered_squares if auto.get(sq[0], {}).get("triggered"))
+def _bingo_render_catalyst_feed(
+    triggered_squares: list,
+    auto: dict,
+    triggers_hist: dict,
+) -> None:
+    n_auto   = sum(1 for sq in triggered_squares if auto.get(sq[0], {}).get("triggered"))
     n_manual = len(triggered_squares) - n_auto
-
     if triggered_squares:
         st.markdown(
             f'<div style="font-family:Roboto Mono,monospace;color:{OB["accent"]};'
@@ -3472,11 +3412,11 @@ def render_gameshire_bingo() -> None:
             unsafe_allow_html=True,
         )
         for sq_id, label, cat, note, auto_trackable in triggered_squares:
-            is_auto = auto.get(sq_id, {}).get("triggered", False)
+            is_auto    = auto.get(sq_id, {}).get("triggered", False)
             evidence   = auto[sq_id]["evidence"] if is_auto else "Manually confirmed"
             src        = auto[sq_id]["source"]   if is_auto else "manual"
             first_seen = triggers_hist.get(sq_id, {}).get("first_seen", "—")
-            cat_color  = CAT_COLOR.get(cat, OB["text"])
+            cat_color  = _BINGO_CAT_COLOR.get(cat, OB["text"])
             if is_auto:
                 badge_html = (
                     f'<span style="background:{OB["green"]}22;color:{OB["green"]};'
@@ -3511,15 +3451,21 @@ def render_gameshire_bingo() -> None:
   NO CATALYSTS CONFIRMED YET — AUTO-CHECKS RAN. WAITING FOR FIRST TRIGGER.
 </div>""", unsafe_allow_html=True)
 
-    # ── Legend ────────────────────────────────────────────────────────────────
+
+def _bingo_render_grid(
+    auto: dict,
+    checked: set,
+    triggers_hist: dict,
+    today_str: str,
+) -> None:
     legend_html = (
         f'<div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:14px;'
         f'font-family:Roboto Mono,monospace;font-size:10px;align-items:center;">'
     )
-    for cat, color in CAT_COLOR.items():
+    for cat, color in _BINGO_CAT_COLOR.items():
         legend_html += (
             f'<span style="color:{color};border:1px solid {color};padding:2px 8px;'
-            f'border-radius:3px;opacity:0.85;">{CAT_LABEL[cat]}</span>'
+            f'border-radius:3px;opacity:0.85;">{_BINGO_CAT_LABEL[cat]}</span>'
         )
     legend_html += (
         f'<span style="color:{OB["green"]};border:1px solid {OB["green"]}55;'
@@ -3530,14 +3476,13 @@ def render_gameshire_bingo() -> None:
     )
     st.markdown(legend_html, unsafe_allow_html=True)
 
-    # ── Grid ──────────────────────────────────────────────────────────────────
     for row_idx, row in enumerate(BINGO_GRID):
         cols = st.columns(5, gap="small")
         for col_idx, (sq_id, label, cat, note, auto_trackable) in enumerate(row):
-            is_auto_triggered  = auto.get(sq_id, {}).get("triggered", False)
-            is_free            = sq_id == "FREE"
-            is_manual_checked  = sq_id in checked and not is_auto_triggered and not is_free
-            cat_color          = CAT_COLOR.get(cat, OB["text"])
+            is_auto_triggered = auto.get(sq_id, {}).get("triggered", False)
+            is_free           = sq_id == "FREE"
+            is_manual_checked = sq_id in checked and not is_auto_triggered and not is_free
+            cat_color         = _BINGO_CAT_COLOR.get(cat, OB["text"])
 
             if is_free:
                 bg           = "rgba(192,132,252,0.15)"
@@ -3576,7 +3521,7 @@ def render_gameshire_bingo() -> None:
   <div style="display:flex;justify-content:space-between;align-items:flex-start;
               margin-bottom:4px;">
     <div style="color:{cat_color};font-size:8px;letter-spacing:1px;opacity:0.8;">
-      {CAT_LABEL.get(cat, '')}
+      {_BINGO_CAT_LABEL.get(cat, '')}
     </div>
     <div>{status_badge}</div>
   </div>
@@ -3611,11 +3556,12 @@ def render_gameshire_bingo() -> None:
                 else:
                     st.caption("auto: pending")
 
-    # ── Score bar ─────────────────────────────────────────────────────────────
+
+def _bingo_render_score_bar(checked: set) -> None:
     total_squares = 24
-    n_checked     = len(checked) - (1 if "FREE" in checked else 0)
-    pct           = int(n_checked / total_squares * 100)
-    bar_color     = OB["green"] if pct >= 50 else OB["amber"] if pct >= 25 else OB["text_dim"]
+    n_checked = len(checked) - (1 if "FREE" in checked else 0)
+    pct       = int(n_checked / total_squares * 100)
+    bar_color = OB["green"] if pct >= 50 else OB["amber"] if pct >= 25 else OB["text_dim"]
     st.markdown(f"""
 <div style="margin-top:20px;font-family:'Roboto Mono',monospace;">
   <div style="color:{OB['text_dim']};font-size:10px;letter-spacing:2px;margin-bottom:6px;">
@@ -3633,6 +3579,73 @@ def render_gameshire_bingo() -> None:
 </div>""", unsafe_allow_html=True)
 
 
+def render_gameshire_bingo() -> None:
+    """Gameshire Hathaway bingo board with auto-check catalyst tracker."""
+    with st.spinner("Running auto-checks…"):
+        auto = _run_bingo_auto_checks()
+
+    triggers_hist = _load_bingo_triggers()
+    today_str = datetime.today().strftime("%Y-%m-%d")
+    hist_changed = False
+    for sq_id, res in auto.items():
+        if res["triggered"] and sq_id not in triggers_hist:
+            triggers_hist[sq_id] = {
+                "first_seen": today_str,
+                "evidence":   res["evidence"],
+                "source":     res["source"],
+            }
+            hist_changed = True
+    if hist_changed:
+        _save_bingo_triggers(triggers_hist)
+
+    if "bingo_checked" not in st.session_state:
+        st.session_state["bingo_checked"] = {"FREE"}
+    checked: set = st.session_state["bingo_checked"]
+    for sq_id, res in auto.items():
+        if res["triggered"]:
+            checked.add(sq_id)
+    checked.add("FREE")
+    st.session_state["bingo_checked"] = checked
+
+    ids = [[sq[0] for sq in row] for row in BINGO_GRID]
+    all_lines = (
+        [ids[r] for r in range(5)] +
+        [[ids[r][c] for r in range(5)] for c in range(5)] +
+        [[ids[i][i] for i in range(5)]] +
+        [[ids[i][4-i] for i in range(5)]]
+    )
+    bingo_lines = [ln for ln in all_lines if all(s in checked for s in ln)]
+    bingo_count = len(bingo_lines)
+
+    bingo_flash = (
+        f'<div style="font-family:Roboto Mono,monospace;color:#c084fc;font-size:18px;'
+        f'font-weight:700;margin-top:10px;letter-spacing:4px;">'
+        f'🎯 B I N G O  ×{bingo_count}  —  THESIS CONFIRMED</div>'
+    ) if bingo_count > 0 else ""
+
+    st.markdown(f"""
+<div style="background:{OB['bg_panel']};border:1px solid {OB['border_hi']};
+            border-radius:6px;padding:20px 24px 12px;margin-bottom:16px;">
+  <div style="font-family:'Roboto Mono',monospace;color:{OB['accent_hi']};
+              font-size:22px;font-weight:700;letter-spacing:3px;">
+    GAMESHIRE HATHAWAY BINGO
+  </div>
+  <div style="font-family:'Roboto Mono',monospace;color:{OB['text_dim']};
+              font-size:11px;margin-top:4px;letter-spacing:1px;">
+    RC TRANSFORMATION THESIS TRACKER  —  AUTO-CHECKS EVERY HOUR  —  MANUAL FLAGS FOR UNVERIFIABLE EVENTS
+  </div>
+  {bingo_flash}
+</div>""", unsafe_allow_html=True)
+
+    triggered_squares = [
+        sq for row in BINGO_GRID for sq in row
+        if sq[0] in checked and sq[0] != "FREE"
+    ]
+    _bingo_render_catalyst_feed(triggered_squares, auto, triggers_hist)
+    _bingo_render_grid(auto, checked, triggers_hist, today_str)
+    _bingo_render_score_bar(checked)
+
+
 def _has_table(con: sqlite3.Connection, name: str) -> bool:
     row = con.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
@@ -3640,14 +3653,8 @@ def _has_table(con: sqlite3.Connection, name: str) -> bool:
     return row is not None
 
 
-def render_osint_config() -> None:
-    cfg = _load_osint_cfg()
-    gt  = cfg.setdefault("google_trends", json.loads(json.dumps(_OSINT_CFG_DEFAULT["google_trends"])))
-    src = cfg.setdefault("sources", json.loads(json.dumps(_OSINT_CFG_DEFAULT["sources"])))
-
-    # ── Section: Google Trends ────────────────────────────────────────────────
+def _osint_render_trends_section(cfg: dict, gt: dict) -> None:
     st.markdown(section_label("GOOGLE TRENDS — KEYWORD MONITOR"), unsafe_allow_html=True)
-
     col_en, col_ttl = st.columns([1, 1])
     with col_en:
         gt_enabled = st.toggle("Enable Google Trends", value=bool(gt.get("enabled", True)),
@@ -3687,14 +3694,13 @@ def render_osint_config() -> None:
 
     if delete_idx is not None:
         terms.pop(delete_idx)
-        gt["enabled"]     = gt_enabled
-        gt["cache_hours"] = cache_h
-        gt["terms"]       = terms
+        gt["enabled"]        = gt_enabled
+        gt["cache_hours"]    = cache_h
+        gt["terms"]          = terms
         cfg["google_trends"] = gt
         _save_osint_cfg(cfg)
         st.rerun()
 
-    # Add new term row
     st.markdown(_html(f'<div style="margin-top:6px;margin-bottom:2px;font-family:Roboto Mono,'
                       f'monospace;font-size:8px;color:{OB["text_dim"]};letter-spacing:.14em;">'
                       f'ADD TERM</div>'), unsafe_allow_html=True)
@@ -3715,9 +3721,9 @@ def render_osint_config() -> None:
             if new_t.strip():
                 terms.append({"term": new_t.strip(), "red_z": new_t_rz,
                                "amber_z": new_t_az, "enabled": True})
-                gt["enabled"]     = gt_enabled
-                gt["cache_hours"] = cache_h
-                gt["terms"]       = terms
+                gt["enabled"]        = gt_enabled
+                gt["cache_hours"]    = cache_h
+                gt["terms"]          = terms
                 cfg["google_trends"] = gt
                 _save_osint_cfg(cfg)
                 st.rerun()
@@ -3725,13 +3731,11 @@ def render_osint_config() -> None:
     gt["enabled"]     = gt_enabled
     gt["cache_hours"] = cache_h
     gt["terms"]       = terms
-
     st.markdown(f'<div style="height:6px;"></div>', unsafe_allow_html=True)
 
-    # ── Section: OSINT Sources ────────────────────────────────────────────────
-    st.markdown(section_label("OSINT DATA SOURCES"), unsafe_allow_html=True)
 
-    # Column headers
+def _osint_render_sources_section(src: dict) -> None:
+    st.markdown(section_label("OSINT DATA SOURCES"), unsafe_allow_html=True)
     hdr_style = (f'style="font-family:Roboto Mono,monospace;font-size:8px;'
                  f'color:{OB["text_dim"]};letter-spacing:.14em;"')
     st.markdown(_html(f"""
@@ -3778,13 +3782,85 @@ def render_osint_config() -> None:
                     f'color:{OB["text_dim"]};padding-top:8px;">{note}</div>',
                     unsafe_allow_html=True,
                 )
+    st.markdown(f'<div style="height:10px;"></div>', unsafe_allow_html=True)
+
+
+def _osint_render_collection_health() -> None:
+    st.markdown(section_label("COLLECTION HEALTH — SOURCE RELIABILITY"), unsafe_allow_html=True)
+    try:
+        if not os.path.exists(_DB_PATH):
+            st.info("No database found — run market_dashboard.py first to populate collection health.")
+            return
+        con_h = sqlite3.connect(_DB_PATH)
+        con_h.row_factory = sqlite3.Row
+        rel_rows = con_h.execute(
+            "SELECT source, fetch_ok, fetch_fail, last_ok_at, last_fail_at "
+            "FROM source_reliability ORDER BY fetch_fail DESC, source ASC LIMIT 60"
+        ).fetchall()
+        err_rows = con_h.execute(
+            "SELECT source, error_msg, created_at FROM fetch_errors "
+            "ORDER BY created_at DESC LIMIT 20"
+        ).fetchall()
+        nitter_rows = (con_h.execute(
+            "SELECT instance, fail_count, last_ok_at FROM nitter_health ORDER BY fail_count ASC"
+        ).fetchall() if _has_table(con_h, "nitter_health") else [])
+        con_h.close()
+
+        if rel_rows:
+            rel_data = []
+            for r in rel_rows:
+                total  = (r["fetch_ok"] or 0) + (r["fetch_fail"] or 0)
+                uptime = f"{100*(r['fetch_ok'] or 0)/total:.0f}%" if total > 0 else "—"
+                last_ok = r["last_ok_at"][:16] if r["last_ok_at"] else "never"
+                rel_data.append({"Source": r["source"], "OK": r["fetch_ok"] or 0,
+                                  "FAIL": r["fetch_fail"] or 0, "Uptime": uptime, "Last OK": last_ok})
+            st.dataframe(pd.DataFrame(rel_data), use_container_width=True, height=280)
+
+        if nitter_rows:
+            st.markdown(
+                f'<div style="font-family:Roboto Mono,monospace;font-size:9px;'
+                f'color:{OB["text_dim"]};letter-spacing:.12em;margin:8px 0 4px;">NITTER INSTANCE HEALTH</div>',
+                unsafe_allow_html=True,
+            )
+            for nr in nitter_rows:
+                fc    = nr["fail_count"] or 0
+                color = OB["red"] if fc > 5 else OB["amber"] if fc > 2 else OB["green"]
+                st.markdown(
+                    f'<div style="font-family:Roboto Mono,monospace;font-size:9px;'
+                    f'color:{color};padding:2px 0;">'
+                    f'{nr["instance"]} &nbsp;— fails: {fc} &nbsp;| last ok: {nr["last_ok_at"] or "never"}</div>',
+                    unsafe_allow_html=True,
+                )
+
+        if err_rows:
+            st.markdown(
+                f'<div style="font-family:Roboto Mono,monospace;font-size:9px;'
+                f'color:{OB["text_dim"]};letter-spacing:.12em;margin:8px 0 4px;">RECENT ERRORS (LAST 20)</div>',
+                unsafe_allow_html=True,
+            )
+            for er in err_rows:
+                ts = (er["created_at"] or "")[:16]
+                st.markdown(
+                    f'<div style="font-family:Roboto Mono,monospace;font-size:8.5px;'
+                    f'color:{OB["red"]};padding:1px 0;white-space:nowrap;overflow:hidden;'
+                    f'text-overflow:ellipsis;">[{ts}] {er["source"]}: {er["error_msg"]}</div>',
+                    unsafe_allow_html=True,
+                )
+    except Exception as _ce:
+        st.warning(f"Collection health unavailable: {_ce}")
+
+
+def render_osint_config() -> None:
+    cfg = _load_osint_cfg()
+    gt  = cfg.setdefault("google_trends", json.loads(json.dumps(_OSINT_CFG_DEFAULT["google_trends"])))
+    src = cfg.setdefault("sources", json.loads(json.dumps(_OSINT_CFG_DEFAULT["sources"])))
+
+    _osint_render_trends_section(cfg, gt)
+    _osint_render_sources_section(src)
 
     cfg["google_trends"] = gt
     cfg["sources"]       = src
 
-    st.markdown(f'<div style="height:10px;"></div>', unsafe_allow_html=True)
-
-    # ── Actions ───────────────────────────────────────────────────────────────
     st.markdown(section_label("ACTIONS"), unsafe_allow_html=True)
     act1, act2, act3 = st.columns([1, 1, 2])
     with act1:
@@ -3810,80 +3886,8 @@ def render_osint_config() -> None:
             unsafe_allow_html=True,
         )
 
-    # ── Collection health dashboard ───────────────────────────────────────────
-    st.markdown(section_label("COLLECTION HEALTH — SOURCE RELIABILITY"), unsafe_allow_html=True)
-    try:
-        if os.path.exists(_DB_PATH):
-            con_h = sqlite3.connect(_DB_PATH)
-            con_h.row_factory = sqlite3.Row
+    _osint_render_collection_health()
 
-            # Source reliability table
-            rel_rows = con_h.execute(
-                "SELECT source, fetch_ok, fetch_fail, last_ok_at, last_fail_at "
-                "FROM source_reliability ORDER BY fetch_fail DESC, source ASC LIMIT 60"
-            ).fetchall()
-            err_rows = con_h.execute(
-                "SELECT source, error_msg, created_at FROM fetch_errors "
-                "ORDER BY created_at DESC LIMIT 20"
-            ).fetchall()
-            nitter_rows = con_h.execute(
-                "SELECT instance, fail_count, last_ok_at FROM nitter_health ORDER BY fail_count ASC"
-            ).fetchall() if _has_table(con_h, "nitter_health") else []
-            con_h.close()
-
-            if rel_rows:
-                import pandas as _pd
-                rel_data = []
-                for r in rel_rows:
-                    total = (r["fetch_ok"] or 0) + (r["fetch_fail"] or 0)
-                    uptime = f"{100*(r['fetch_ok'] or 0)/total:.0f}%" if total > 0 else "—"
-                    last_ok = r["last_ok_at"][:16] if r["last_ok_at"] else "never"
-                    rel_data.append({
-                        "Source": r["source"],
-                        "OK": r["fetch_ok"] or 0,
-                        "FAIL": r["fetch_fail"] or 0,
-                        "Uptime": uptime,
-                        "Last OK": last_ok,
-                    })
-                _df_rel = _pd.DataFrame(rel_data)
-                st.dataframe(_df_rel, use_container_width=True, height=280)
-
-            if nitter_rows:
-                st.markdown(
-                    f'<div style="font-family:Roboto Mono,monospace;font-size:9px;'
-                    f'color:{OB["text_dim"]};letter-spacing:.12em;margin:8px 0 4px;">NITTER INSTANCE HEALTH</div>',
-                    unsafe_allow_html=True,
-                )
-                for nr in nitter_rows:
-                    fc = nr["fail_count"] or 0
-                    color = OB["red"] if fc > 5 else OB["amber"] if fc > 2 else OB["green"]
-                    st.markdown(
-                        f'<div style="font-family:Roboto Mono,monospace;font-size:9px;'
-                        f'color:{color};padding:2px 0;">'
-                        f'{nr["instance"]} &nbsp;— fails: {fc} &nbsp;| last ok: {nr["last_ok_at"] or "never"}</div>',
-                        unsafe_allow_html=True,
-                    )
-
-            if err_rows:
-                st.markdown(
-                    f'<div style="font-family:Roboto Mono,monospace;font-size:9px;'
-                    f'color:{OB["text_dim"]};letter-spacing:.12em;margin:8px 0 4px;">RECENT ERRORS (LAST 20)</div>',
-                    unsafe_allow_html=True,
-                )
-                for er in err_rows:
-                    ts = (er["created_at"] or "")[:16]
-                    st.markdown(
-                        f'<div style="font-family:Roboto Mono,monospace;font-size:8.5px;'
-                        f'color:{OB["red"]};padding:1px 0;white-space:nowrap;overflow:hidden;'
-                        f'text-overflow:ellipsis;">[{ts}] {er["source"]}: {er["error_msg"]}</div>',
-                        unsafe_allow_html=True,
-                    )
-        else:
-            st.info("No database found — run market_dashboard.py first to populate collection health.")
-    except Exception as _ce:
-        st.warning(f"Collection health unavailable: {_ce}")
-
-    # ── EIA key sync note ─────────────────────────────────────────────────────
     eia_key = src.get("cushing_eia", {}).get("api_key", "").strip()
     if eia_key:
         st.markdown(_html(f"""
@@ -3906,7 +3910,7 @@ def _render_dashboard_tab(latest_df, deltas, streaks) -> None:
     render_category_grid(latest_df, deltas, streaks)
     render_gme_panel()
     render_movers(deltas, latest_df)
-    st.markdown(hr(), unsafe_allow_html=True)
+    st.markdown(_hrule(), unsafe_allow_html=True)
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────
@@ -3949,7 +3953,7 @@ def main() -> None:
     if systemic_alert:
         _render_systemic_alert(systemic_alert)
     render_refresh_bar(latest_date)
-    st.markdown(hr(), unsafe_allow_html=True)
+    st.markdown(_hrule(), unsafe_allow_html=True)
 
     # ── Tab-dispatched content ─────────────────────────────────────────────────
     _NAV_DISPATCH = {
@@ -3962,6 +3966,12 @@ def main() -> None:
         "FULL TABLE":         lambda: render_table(latest_df),
         "GAMESHIRE WAR ROOM": lambda: render_gameshire_warroom(),
         "OSINT CONFIG":       lambda: render_osint_config(),
+        "SIGNAL TAPE":        lambda: _sv.render_signal_tape(all_df, CATEGORIES) if _SV_AVAILABLE else st.info("signal_views not available"),
+        "ALERT LOG":          lambda: _sv.render_alert_log(all_df, CATEGORIES) if _SV_AVAILABLE else st.info("signal_views not available"),
+        "STRESS EPISODES":    lambda: _sv.render_stress_episodes(all_df, CATEGORIES, CATEGORY_WEIGHTS, KNOWN_STUBS) if _SV_AVAILABLE else st.info("signal_views not available"),
+        "TWEET × PRICE":      lambda: _sv.render_tweet_price() if _SV_AVAILABLE else st.info("signal_views not available"),
+        "MACRO CALENDAR":     lambda: _sv.render_macro_calendar(all_df, CATEGORIES, CATEGORY_WEIGHTS, KNOWN_STUBS) if _SV_AVAILABLE else st.info("signal_views not available"),
+        "CO-OCCURRENCE":      lambda: _sv.render_cooccurrence(all_df, CATEGORIES) if _SV_AVAILABLE else st.info("signal_views not available"),
     }
     _NAV_DISPATCH.get(active or "DASHBOARD", lambda: None)()
 
