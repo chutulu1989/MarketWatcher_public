@@ -37,6 +37,7 @@ def _no_real_network(monkeypatch):
         )
 
     monkeypatch.setattr(fetchers._session, "get", _blocked)
+    monkeypatch.setattr(fetchers._session, "post", _blocked)
 
 
 @pytest.fixture()
@@ -47,7 +48,7 @@ def tmp_db(monkeypatch, tmp_path):
 
     db_file = tmp_path / "test_mw.db"
     # Patch both namespaces: md.DB_PATH for backward compat; db.DB_PATH because
-    # db_connect() closes over db's own module-level DB_PATH after the Phase 6 split.
+    # db_connect() closes over db's own module-level DB_PATH, not md's re-exported copy.
     monkeypatch.setattr(md, "DB_PATH", str(db_file))
     monkeypatch.setattr(db, "DB_PATH", str(db_file))
 

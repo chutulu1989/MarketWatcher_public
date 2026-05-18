@@ -1,11 +1,37 @@
-pandas
-python-dotenv
-fredapi
-yfinance
-quandl
-requests
-pyyaml
-vaderSentiment
-feedparser
-pypdf
-websockets
+# MarketWatcher — runtime dependencies
+# Generated: 2026-05-18
+# Install: pip install -r requirements.txt
+
+# Core data pipeline
+pandas>=2.3.3
+numpy>=2.3.3
+requests>=2.32.5
+python-dotenv>=1.1.1
+
+# Market data sources
+fredapi>=0.5.2
+yfinance>=0.2.66
+Nasdaq-Data-Link>=1.0.4
+pytrends>=4.9.2
+
+# Dashboard
+streamlit>=1.50.0
+plotly>=6.3.1
+
+# NLP / sentiment
+vaderSentiment>=3.3.2
+transformers>=4.0.0      # optional — falls back to VADER if absent
+
+# News / document parsing
+feedparser>=6.0.12
+pypdf>=6.10.2
+beautifulsoup4>=4.14.2
+lxml>=6.1.0
+
+# Utilities
+PyYAML>=6.0.3
+websockets>=15.0.1
+scipy>=1.0.0             # optional — used for z-score helpers
+
+# Alerts (Windows desktop notifications — optional)
+winotify>=1.1.0          # optional — Windows toast alerts; silently skipped if absent

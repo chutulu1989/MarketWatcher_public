@@ -257,3 +257,25 @@ def _log_fetch_ok(source: str) -> None:
             )
     except Exception:
         pass
+
+
+def db_integrity_check(verbose: bool = False) -> bool:
+    """
+    Run SQLite PRAGMA integrity_check and foreign_key_check.
+    Returns True if the database is clean; prints issues and returns False otherwise.
+    Safe to call before every scan — SQLite runs it in O(N) with minimal I/O.
+    """
+    try:
+        with db_connect() as con:
+            ic = con.execute("PRAGMA integrity_check(10)").fetchall()
+            fk = con.execute("PRAGMA foreign_key_check").fetchall()
+        ok = (len(ic) == 1 and ic[0][0] == "ok") and not fk
+        if ok:
+            if verbose:
+                print("[db] Integrity check passed.")
+        else:
+            print(f"[db] ⚠️ Integrity issues: integrity_check={ic}, fk_violations={len(fk)}")
+        return ok
+    except Exception as exc:
+        print(f"[db] Integrity check error: {exc}")
+        return False

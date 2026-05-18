@@ -1202,3 +1202,596 @@ class TestScoreCushing:
         monkeypatch.setattr(ft, "EIA_API_KEY", "")
         sig = score_cushing(None, None)
         assert _is_na(sig)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Additional scorer tests
+# ─────────────────────────────────────────────────────────────────────────────
+from scorers import (
+    score_sofr_volume,
+    score_sofr_bgcr_spread,
+    score_bgcr_tgcr_spread,
+    score_ust_repo_fails,
+    score_fed_sec_lending,
+    score_microstructure,
+    score_equity_breadth,
+    score_tga_daily,
+    score_rate_expectations,
+    score_credit_cliff,
+    score_zillow_lead,
+    score_auction_tail,
+    score_congressional_trading,
+    score_fomc_tone,
+    score_twitter_watch,
+    score_grid_demand,
+    score_reddit_sentiment,
+    score_ais_traffic,
+    score_cpi_basket,
+    score_underwear_index,
+    score_kcfsi,
+    score_defi_tvl,
+    score_mempool_fees,
+    score_wiki_stress_views,
+    score_wiki_gme_views,
+    score_tsa_throughput,
+    score_github_gme,
+    score_cuts_priced_in,
+    score_bank_stress_proxy,
+    score_revision_breadth,
+    score_gme_ftd,
+    score_finra_ats_dark_pool,
+)
+
+
+# ── score_sofr_volume ─────────────────────────────────────────────────────────
+class TestScoreSofrVolume:
+    def test_red(self):
+        assert _is_red(score_sofr_volume(1500.0))  # < 2000
+
+    def test_amber(self):
+        assert _is_amber(score_sofr_volume(2200.0))  # < 2500
+
+    def test_green(self):
+        assert _is_green(score_sofr_volume(3000.0))
+
+    def test_na(self):
+        assert _is_na(score_sofr_volume(None))
+
+
+# ── score_sofr_bgcr_spread ────────────────────────────────────────────────────
+class TestScoreSofrBgcrSpread:
+    def test_red(self):
+        # SOFR 0.20%, BGCR 0.09% → spread 11bps > 10 → RED
+        assert _is_red(score_sofr_bgcr_spread(0.20, 0.09))
+
+    def test_amber(self):
+        # spread 7bps > 5
+        assert _is_amber(score_sofr_bgcr_spread(0.15, 0.08))
+
+    def test_green(self):
+        assert _is_green(score_sofr_bgcr_spread(0.10, 0.09))
+
+    def test_na_sofr_none(self):
+        assert _is_na(score_sofr_bgcr_spread(None, 0.10))
+
+    def test_na_bgcr_none(self):
+        assert _is_na(score_sofr_bgcr_spread(0.10, None))
+
+
+# ── score_bgcr_tgcr_spread ────────────────────────────────────────────────────
+class TestScoreBgcrTgcrSpread:
+    def test_red(self):
+        # spread 6bps > 5
+        assert _is_red(score_bgcr_tgcr_spread(0.16, 0.10))
+
+    def test_amber(self):
+        # spread 3bps > 2
+        assert _is_amber(score_bgcr_tgcr_spread(0.13, 0.10))
+
+    def test_green(self):
+        assert _is_green(score_bgcr_tgcr_spread(0.11, 0.10))
+
+    def test_na(self):
+        assert _is_na(score_bgcr_tgcr_spread(None, 0.10))
+
+
+# ── score_ust_repo_fails ──────────────────────────────────────────────────────
+class TestScoreUstRepoFails:
+    def test_red(self):
+        assert _is_red(score_ust_repo_fails(350e9))  # > $300B
+
+    def test_amber(self):
+        assert _is_amber(score_ust_repo_fails(150e9))  # > $100B
+
+    def test_green(self):
+        assert _is_green(score_ust_repo_fails(50e9))
+
+    def test_na(self):
+        assert _is_na(score_ust_repo_fails(None))
+
+
+# ── score_fed_sec_lending ─────────────────────────────────────────────────────
+class TestScoreFedSecLending:
+    def test_amber_above_ma(self):
+        # val > 1.25 * ma
+        assert _is_amber(score_fed_sec_lending(10e9, 7e9))
+
+    def test_green(self):
+        assert _is_green(score_fed_sec_lending(5e9, 6e9))
+
+    def test_na_val_none(self):
+        assert _is_na(score_fed_sec_lending(None, 5e9))
+
+    def test_na_ma_none(self):
+        # val present but no baseline
+        sig = score_fed_sec_lending(5e9, None)
+        assert _is_na(sig)
+
+
+# ── score_microstructure ──────────────────────────────────────────────────────
+class TestScoreMicrostructure:
+    def test_na_empty(self):
+        assert _is_na(score_microstructure({}))
+
+    def test_na_none_fields(self):
+        assert _is_na(score_microstructure({"odd_closes": None, "dark_pool_premium": None}))
+
+    def test_green_stub(self):
+        assert _is_green(score_microstructure({"odd_closes": 100, "dark_pool_premium": 0.5}))
+
+
+# ── score_equity_breadth ──────────────────────────────────────────────────────
+class TestScoreEquityBreadth:
+    def test_red_rsp(self):
+        assert _is_red(score_equity_breadth(0.9, -4.0, None))
+
+    def test_amber_rsp(self):
+        assert _is_amber(score_equity_breadth(0.9, -2.0, None))
+
+    def test_red_iwm(self):
+        assert _is_red(score_equity_breadth(0.9, None, -6.0))
+
+    def test_amber_iwm(self):
+        assert _is_amber(score_equity_breadth(0.9, None, -4.0))
+
+    def test_green(self):
+        assert _is_green(score_equity_breadth(0.9, 0.5, 0.5))
+
+    def test_na_both_none(self):
+        assert _is_na(score_equity_breadth(None, None, None))
+
+
+# ── score_tga_daily ───────────────────────────────────────────────────────────
+class TestScoreTgaDaily:
+    def test_delegates_to_score_tga_red(self):
+        from scorers import score_tga
+        assert score_tga_daily(2e12).level == score_tga(2e12).level
+
+    def test_delegates_na(self):
+        assert _is_na(score_tga_daily(None))
+
+
+# ── score_rate_expectations ───────────────────────────────────────────────────
+class TestScoreRateExpectations:
+    def test_red_when_slope_emergency(self):
+        # slope < -75 → RED
+        sig = score_rate_expectations(-100.0, None)
+        assert _is_red(sig)
+
+    def test_amber_when_slope_cut(self):
+        # -75 < slope < -25 → AMBER
+        sig = score_rate_expectations(-50.0, None)
+        assert _is_amber(sig)
+
+    def test_green_both_neutral(self):
+        sig = score_rate_expectations(0.0, 0.0)
+        assert _is_green(sig)
+
+    def test_na_both_none(self):
+        sig = score_rate_expectations(None, None)
+        assert _is_na(sig)
+
+
+# ── score_credit_cliff ────────────────────────────────────────────────────────
+class TestScoreCreditCliff:
+    def test_returns_three_signals(self):
+        sigs = score_credit_cliff({"bbb_oas": 1.0, "ccc_oas": 10.0, "bb_oas": 2.0, "ci_tight": 5.0})
+        assert len(sigs) == 3
+
+    def test_bbb_red(self):
+        sigs = score_credit_cliff({"bbb_oas": 3.0, "ccc_oas": None, "bb_oas": None, "ci_tight": None})
+        assert _is_red(sigs[0])
+
+    def test_bbb_amber(self):
+        sigs = score_credit_cliff({"bbb_oas": 2.0, "ccc_oas": None, "bb_oas": None, "ci_tight": None})
+        assert _is_amber(sigs[0])
+
+    def test_ci_red(self):
+        sigs = score_credit_cliff({"bbb_oas": None, "ccc_oas": None, "bb_oas": None, "ci_tight": 35.0})
+        assert _is_red(sigs[2])
+
+    def test_all_na(self):
+        sigs = score_credit_cliff({})
+        assert all(_is_na(s) for s in sigs)
+
+
+# ── score_zillow_lead ─────────────────────────────────────────────────────────
+class TestScoreZillowLead:
+    def test_red_large_diff(self):
+        # ZORI 8%, CPI 4% → diff 4 > 3 → RED
+        assert _is_red(score_zillow_lead(8.0, 4.0))
+
+    def test_amber_moderate_diff(self):
+        # diff 2 > 1.5 → AMBER
+        assert _is_amber(score_zillow_lead(6.0, 4.0))
+
+    def test_amber_no_cpi(self):
+        assert _is_amber(score_zillow_lead(5.0, None))
+
+    def test_green_negative_diff(self):
+        # diff -4 < -3 → GREEN
+        assert _is_green(score_zillow_lead(2.0, 6.0))
+
+    def test_green_normal(self):
+        assert _is_green(score_zillow_lead(4.0, 4.0))
+
+    def test_na_no_zori(self):
+        assert _is_na(score_zillow_lead(None, 4.0))
+
+
+# ── score_auction_tail ────────────────────────────────────────────────────────
+class TestScoreAuctionTail:
+    def test_red(self):
+        assert _is_red(score_auction_tail({"10Y": 5.0}))
+
+    def test_amber(self):
+        assert _is_amber(score_auction_tail({"10Y": 2.5}))
+
+    def test_green(self):
+        assert _is_green(score_auction_tail({"10Y": 0.5}))
+
+    def test_na_empty(self):
+        assert _is_na(score_auction_tail({}))
+
+    def test_na_all_none(self):
+        assert _is_na(score_auction_tail({"2Y": None, "10Y": None, "30Y": None}))
+
+
+# ── score_congressional_trading ───────────────────────────────────────────────
+class TestScoreCongressionalTrading:
+    def test_red(self):
+        assert _is_red(score_congressional_trading({"cluster_count": 10, "sell_dominated": True, "raw_count": 50, "top_tickers": ["SPY"]}))
+
+    def test_amber(self):
+        assert _is_amber(score_congressional_trading({"cluster_count": 5, "sell_dominated": False, "raw_count": 20, "top_tickers": []}))
+
+    def test_green(self):
+        assert _is_green(score_congressional_trading({"cluster_count": 1, "sell_dominated": False, "raw_count": 3, "top_tickers": []}))
+
+    def test_na(self):
+        assert _is_na(score_congressional_trading({"cluster_count": None}))
+
+
+# ── score_fomc_tone ───────────────────────────────────────────────────────────
+class TestScoreFomcTone:
+    def test_red_hawkish(self):
+        assert _is_red(score_fomc_tone({"score": 0.40, "doc_date": "2026-05-01"}))
+
+    def test_amber_leaning(self):
+        assert _is_amber(score_fomc_tone({"score": 0.10, "doc_date": "2026-05-01"}))
+
+    def test_green_dovish(self):
+        assert _is_green(score_fomc_tone({"score": -0.30, "doc_date": "2026-05-01"}))
+
+    def test_green_neutral(self):
+        assert _is_green(score_fomc_tone({"score": 0.00, "doc_date": "2026-05-01"}))
+
+    def test_na(self):
+        assert _is_na(score_fomc_tone({"score": None}))
+
+
+# ── score_twitter_watch ───────────────────────────────────────────────────────
+class TestScoreTwitterWatch:
+    def test_green_no_posts(self):
+        assert _is_green(score_twitter_watch({"new_24h": 0}))
+
+    def test_red_bearish_vader(self):
+        assert _is_red(score_twitter_watch({"new_24h": 2, "vader_compound": -0.7, "latest_author": "RC"}))
+
+    def test_green_bullish_vader(self):
+        assert _is_green(score_twitter_watch({"new_24h": 1, "vader_compound": 0.8, "latest_author": "DFV"}))
+
+    def test_amber_no_vader(self):
+        assert _is_amber(score_twitter_watch({"new_24h": 3, "latest_author": "RC"}))
+
+
+# ── score_grid_demand ─────────────────────────────────────────────────────────
+class TestScoreGridDemand:
+    def test_red(self):
+        assert _is_red(score_grid_demand({"yoy_pct": -5.0}))
+
+    def test_amber(self):
+        assert _is_amber(score_grid_demand({"yoy_pct": -2.0}))
+
+    def test_green(self):
+        assert _is_green(score_grid_demand({"yoy_pct": 1.5}))
+
+    def test_na(self):
+        assert _is_na(score_grid_demand({"yoy_pct": None}))
+
+
+# ── score_reddit_sentiment ────────────────────────────────────────────────────
+class TestScoreRedditSentiment:
+    def test_red_panic_zscore(self):
+        assert _is_red(score_reddit_sentiment({"compound": -0.5, "z_score": -2.5, "post_count": 100}))
+
+    def test_amber_mania(self):
+        assert _is_amber(score_reddit_sentiment({"compound": 0.6, "z_score": 2.5, "post_count": 100}))
+
+    def test_amber_negative_sentiment(self):
+        assert _is_amber(score_reddit_sentiment({"compound": -0.4, "z_score": None, "post_count": 50}))
+
+    def test_green(self):
+        assert _is_green(score_reddit_sentiment({"compound": 0.1, "z_score": 0.5, "post_count": 80}))
+
+    def test_na(self):
+        assert _is_na(score_reddit_sentiment({"compound": None}))
+
+
+# ── score_ais_traffic ─────────────────────────────────────────────────────────
+class TestScoreAisTraffic:
+    def test_red_low_ratio(self):
+        sig = score_ais_traffic({"counts": {"Malacca": 10}, "ratios": {"Malacca": 0.50}})
+        assert _is_red(sig)
+
+    def test_amber_below_normal(self):
+        sig = score_ais_traffic({"counts": {"Malacca": 15}, "ratios": {"Malacca": 0.75}})
+        assert _is_amber(sig)
+
+    def test_green(self):
+        sig = score_ais_traffic({"counts": {"Malacca": 20}, "ratios": {"Malacca": 0.95}})
+        assert _is_green(sig)
+
+    def test_na_no_counts(self):
+        assert _is_na(score_ais_traffic({"counts": {}, "ratios": {}}))
+
+
+# ── score_cpi_basket ──────────────────────────────────────────────────────────
+class TestScoreCpiBasket:
+    def test_red(self):
+        assert _is_red(score_cpi_basket({"yoy_pct": 8.0}))
+
+    def test_amber(self):
+        assert _is_amber(score_cpi_basket({"yoy_pct": 5.0}))
+
+    def test_green_deflation(self):
+        assert _is_green(score_cpi_basket({"yoy_pct": -0.5}))
+
+    def test_green_normal(self):
+        assert _is_green(score_cpi_basket({"yoy_pct": 2.5}))
+
+    def test_na(self):
+        assert _is_na(score_cpi_basket({"yoy_pct": None}))
+
+
+# ── score_underwear_index ─────────────────────────────────────────────────────
+class TestScoreUnderwearIndex:
+    def test_red(self):
+        assert _is_red(score_underwear_index({"yoy_pct": -6.0}))
+
+    def test_amber(self):
+        assert _is_amber(score_underwear_index({"yoy_pct": -3.0}))
+
+    def test_green(self):
+        assert _is_green(score_underwear_index({"yoy_pct": 2.0}))
+
+    def test_na(self):
+        assert _is_na(score_underwear_index({"yoy_pct": None}))
+
+
+# ── score_kcfsi ───────────────────────────────────────────────────────────────
+class TestScoreKcfsi:
+    def test_red(self):
+        assert _is_red(score_kcfsi(1.5))
+
+    def test_amber(self):
+        assert _is_amber(score_kcfsi(0.7))
+
+    def test_green(self):
+        assert _is_green(score_kcfsi(-0.2))
+
+    def test_na(self):
+        assert _is_na(score_kcfsi(None))
+
+
+# ── score_defi_tvl ────────────────────────────────────────────────────────────
+class TestScoreDefiTvl:
+    def test_red(self):
+        assert _is_red(score_defi_tvl(-35.0))
+
+    def test_amber_drop(self):
+        assert _is_amber(score_defi_tvl(-20.0))
+
+    def test_amber_surge(self):
+        assert _is_amber(score_defi_tvl(25.0))
+
+    def test_green(self):
+        assert _is_green(score_defi_tvl(5.0))
+
+    def test_na(self):
+        assert _is_na(score_defi_tvl(None))
+
+
+# ── score_mempool_fees ────────────────────────────────────────────────────────
+class TestScoreMempoolFees:
+    def test_red(self):
+        assert _is_red(score_mempool_fees(600.0))
+
+    def test_amber(self):
+        assert _is_amber(score_mempool_fees(150.0))
+
+    def test_green(self):
+        assert _is_green(score_mempool_fees(30.0))
+
+    def test_na(self):
+        assert _is_na(score_mempool_fees(None))
+
+
+# ── score_wiki_stress_views ───────────────────────────────────────────────────
+class TestScoreWikiStressViews:
+    def test_red(self):
+        assert _is_red(score_wiki_stress_views(450.0))
+
+    def test_amber(self):
+        assert _is_amber(score_wiki_stress_views(200.0))
+
+    def test_green(self):
+        assert _is_green(score_wiki_stress_views(50.0))
+
+    def test_na(self):
+        assert _is_na(score_wiki_stress_views(None))
+
+
+# ── score_wiki_gme_views ──────────────────────────────────────────────────────
+class TestScoreWikiGmeViews:
+    def test_red(self):
+        assert _is_red(score_wiki_gme_views(600.0))
+
+    def test_amber(self):
+        assert _is_amber(score_wiki_gme_views(250.0))
+
+    def test_green(self):
+        assert _is_green(score_wiki_gme_views(80.0))
+
+    def test_na(self):
+        assert _is_na(score_wiki_gme_views(None))
+
+
+# ── score_tsa_throughput ──────────────────────────────────────────────────────
+class TestScoreTsaThroughput:
+    def test_red(self):
+        assert _is_red(score_tsa_throughput(-30.0))
+
+    def test_amber(self):
+        assert _is_amber(score_tsa_throughput(-15.0))
+
+    def test_green(self):
+        assert _is_green(score_tsa_throughput(-5.0))
+
+    def test_na(self):
+        assert _is_na(score_tsa_throughput(None))
+
+
+# ── score_github_gme ──────────────────────────────────────────────────────────
+class TestScoreGithubGme:
+    def test_na_none(self):
+        assert _is_na(score_github_gme(None))
+
+    def test_na_zero(self):
+        assert _is_na(score_github_gme(0))
+
+    def test_green_active(self):
+        assert _is_green(score_github_gme(60))
+
+    def test_amber_limited(self):
+        assert _is_amber(score_github_gme(20))
+
+    def test_na_minimal(self):
+        assert _is_na(score_github_gme(5))
+
+
+# ── score_cuts_priced_in ──────────────────────────────────────────────────────
+class TestScoreCutsPricedIn:
+    def test_red_panic_cuts(self):
+        assert _is_red(score_cuts_priced_in(3.5))
+
+    def test_amber_aggressive_cuts(self):
+        assert _is_amber(score_cuts_priced_in(2.5))
+
+    def test_amber_hike_path(self):
+        assert _is_amber(score_cuts_priced_in(-1.5))
+
+    def test_green(self):
+        assert _is_green(score_cuts_priced_in(0.5))
+
+    def test_na(self):
+        assert _is_na(score_cuts_priced_in(None))
+
+
+# ── score_bank_stress_proxy ───────────────────────────────────────────────────
+class TestScoreBankStressProxy:
+    def test_red_iv_and_dep(self):
+        # iv_rv > 2.0 AND dep < 0 → RED
+        assert _is_red(score_bank_stress_proxy({"iv_rv_ratio": 2.5, "deposit_wow_pct": -1.0}))
+
+    def test_amber_high_iv(self):
+        # iv_rv > 1.8 but dep >= 0
+        assert _is_amber(score_bank_stress_proxy({"iv_rv_ratio": 1.9, "deposit_wow_pct": 0.5}))
+
+    def test_amber_dep_drop(self):
+        assert _is_amber(score_bank_stress_proxy({"iv_rv_ratio": 1.0, "deposit_wow_pct": -3.0}))
+
+    def test_green(self):
+        assert _is_green(score_bank_stress_proxy({"iv_rv_ratio": 1.2, "deposit_wow_pct": 0.5}))
+
+    def test_na_both_none(self):
+        assert _is_na(score_bank_stress_proxy({"iv_rv_ratio": None, "deposit_wow_pct": None}))
+
+
+# ── score_revision_breadth ────────────────────────────────────────────────────
+class TestScoreRevisionBreadth:
+    def test_red(self):
+        assert _is_red(score_revision_breadth(0.70))
+
+    def test_amber(self):
+        assert _is_amber(score_revision_breadth(0.55))
+
+    def test_green(self):
+        assert _is_green(score_revision_breadth(0.30))
+
+    def test_na(self):
+        assert _is_na(score_revision_breadth(None))
+
+
+# ── score_gme_ftd ─────────────────────────────────────────────────────────────
+class TestScoreGmeFtd:
+    def test_red_shares(self):
+        assert _is_red(score_gme_ftd({"ftd_shares": 600_000, "notional": 0, "settlement_date": "2026-05-01"}))
+
+    def test_red_notional(self):
+        assert _is_red(score_gme_ftd({"ftd_shares": 50_000, "notional": 12e6, "settlement_date": "2026-05-01"}))
+
+    def test_amber_shares(self):
+        assert _is_amber(score_gme_ftd({"ftd_shares": 150_000, "notional": 0, "settlement_date": "2026-05-01"}))
+
+    def test_green_small(self):
+        assert _is_green(score_gme_ftd({"ftd_shares": 5_000, "notional": 100_000, "settlement_date": "2026-05-01"}))
+
+    def test_green_zero(self):
+        assert _is_green(score_gme_ftd({"ftd_shares": 0, "notional": 0, "settlement_date": "2026-05-01"}))
+
+    def test_na(self):
+        assert _is_na(score_gme_ftd({"ftd_shares": None}))
+
+
+# ── score_finra_ats_dark_pool ─────────────────────────────────────────────────
+class TestScoreFinraAtsDarkPool:
+    def test_na_when_none(self):
+        assert _is_na(score_finra_ats_dark_pool(None))
+
+    def test_green_normal_range(self):
+        assert _is_green(score_finra_ats_dark_pool(0.37))   # 37% — normal
+
+    def test_amber_elevated(self):
+        assert _is_amber(score_finra_ats_dark_pool(0.43))   # 43% — above norm
+
+    def test_red_surge(self):
+        assert _is_red(score_finra_ats_dark_pool(0.48))     # 48% — unusual surge
+
+    def test_accepts_percent_form(self):
+        sig = score_finra_ats_dark_pool(38.0)               # passed as pct not fraction
+        assert _is_green(sig)
+
+    def test_detail_contains_pct(self):
+        sig = score_finra_ats_dark_pool(0.40)
+        assert "40.0%" in sig.detail

@@ -13,9 +13,11 @@ from pathlib import Path
 import pandas as pd
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
 
-from typing import Dict, Tuple
+from typing import Any, Dict, Tuple
+from alerts import dispatch_alerts
 from db import (
     DB_PATH, Signal, max_level, _today,
+    db_integrity_check,
     bps, fmt_usd, last_value, last_two_values,
     recent_days, _safe_float, _z_score,
     db_connect, db_init, db_get_or_create_run, db_get_metric_id,
@@ -83,49 +85,37 @@ METRIC_META: Dict[str, Tuple[str, str]] = {
     "EUR/JPY (broad yen signal)":    ("Yahoo",         "% change"),
     # Premium-data stubs
     "Cross-currency basis":          ("n/a",           "bps"),
-    # Phase 1
     "Primary dealer net UST":        ("NYFed",         "USD"),
-    # Phase 2
     "Rate expectations (SOFR/FedWatch)": ("FRED+CME",   "bps"),
-    # Phase 3 — COT
     "COT: 10Y Treasury spec net":    ("CFTC",          "contracts"),
     "COT: JPY spec net":             ("CFTC",          "contracts"),
     "COT: S&P 500 spec net":         ("CFTC",          "contracts"),
     "COT: Gold spec net":            ("CFTC",          "contracts"),
     "COT: EUR spec net":             ("CFTC",          "contracts"),
-    # Phase 4 — Auctions
     "Auction health: 2Y":            ("Treasury",      "ratio/%"),
     "Auction health: 10Y":           ("Treasury",      "ratio/%"),
     "Auction health: 30Y":           ("Treasury",      "ratio/%"),
-    # Phase 5 — Credit cliff
     "BBB OAS (fallen-angel cliff)":  ("FRED",          "%"),
     "CCC/BB OAS ratio":              ("FRED",          "ratio"),
     "C&I loan tightening":           ("FRED",          "%net"),
-    # Phase 6 — Stress indices
     "OFR Financial Stress Index":    ("FRED/OFR",      "index"),
     "ANFCI (adj. fin. conditions)":  ("FRED",          "index"),
-    # Phase 7 — Labor
     "Initial jobless claims":        ("FRED",          "persons"),
-    # Phase 8 — Options flow
     "Vol risk premium (VIX/RV)":     ("Yahoo",         "ratio"),
     "SPX skew slope":                ("Yahoo",         "vol pts"),
-    # Phase 9 — CIP
     "CIP deviation (USD/JPY)":       ("Yahoo+FRED",    "bps"),
-    # Phase 10 — TGA daily
     "TGA balance (daily)":           ("Treasury",      "USD"),
-    # Fix 6 — UST repo fails
     "UST repo fails":                ("NYFed",         "USD"),
     # NY Fed reference rate metrics
     "SOFR daily volume":             ("NYFed",         "B USD"),
     "SOFR–BGCR spread":              ("NYFed",         "bps"),
     "BGCR–TGCR spread":              ("NYFed",         "bps"),
-    # Phase 11 — Commodities
     "WTI crude 5d move":             ("Yahoo",         "%"),
     "Copper/Gold ratio":             ("Yahoo",         "ratio"),
-    # Phase 12 — Sovereign
     "Euro HY OAS":                   ("FRED",          "%"),
     "EMB–LQD 1M return spread":      ("Yahoo",         "%"),
-    # OSINT / Alt Data (Parts B1–B8)
+    "FINRA ATS dark pool share":     ("FINRA",         "%"),
+    # OSINT / Alt Data
     "Baltic Dry Index (BDI)":        ("FRED",          "index"),
     "Cushing crude inventory":       ("FRED",          "million bbls"),
     "Withheld tax receipts WoW%":    ("Treasury",      "%"),
@@ -134,29 +124,21 @@ METRIC_META: Dict[str, Tuple[str, str]] = {
     "BTC perp funding rate":         ("Binance",       "bps ann."),
     "Zillow rent vs CPI shelter lead": ("Zillow/FRED", "YoY %"),
     "SEC going concern filings (30d)": ("EDGAR",       "count"),
-    # Phase A1 — Auction tail
-    "Auction tail (2Y/10Y/30Y)":      ("Treasury",    "bps"),
-    # Phase A4 — FINRA short volume
-    "FINRA short ratio (S&P basket)": ("FINRA",       "%"),
-    # Phase A5 — Form 4
-    "Form 4 insider clusters":        ("EDGAR",       "count"),
-    # Phase B1 — Twitter watch
+    "Auction tail (2Y/10Y/30Y)":         ("Treasury",    "bps"),
+    "Congressional trading clusters":    ("House/Senate", "count"),
+    "FINRA short ratio (S&P basket)":    ("FINRA",       "%"),
+    "Form 4 insider clusters":           ("EDGAR",       "count"),
     "RC/DFV/Burry tweet watch":       ("Nitter/RSS",  "posts/24h"),
-    # Phase B2 — EIA grid
     "Power grid demand YoY (EIA)":    ("EIA",         "% YoY"),
-    # Phase D — OSINT expansion
     "KCFSI (Kansas City FSI)":        ("FRED",        "index"),
     "FDIC bank failures (90d)":       ("FDIC",        "count"),
     "StockTwits GME bullish%":        ("StockTwits",  "%"),
     "TSA throughput WoW%":            ("TSA",         "%"),
     "GitHub GME commits (30d)":       ("GitHub",      "count"),
-    # Phase 3A-C — new analyst-grade metrics
     "Cuts priced in (3M)":            ("FRED",        "# cuts"),
     "Bank stress proxy (XLF IV/RV)":  ("Yahoo+FRED",  "ratio/%"),
     "Earnings revision breadth":      ("Yahoo",       "fraction"),
-    # Kali-2A — RSS news sentiment
     "Financial news sentiment (RSS)":        ("RSS/NLP",  "compound"),
-    # Kali-2C — EDGAR entity surge
     "EDGAR going-concern entity surge":      ("EDGAR",    "entities"),
     # GME FTD — SEC semi-monthly fails-to-deliver
     "GME FTD daily":                         ("SEC",      "shares"),
@@ -186,210 +168,297 @@ def _acquire_lock() -> bool:
 def _release_lock() -> None:
     _LOCK_PATH.unlink(missing_ok=True)
 
+# ---------- Parallel fetch infrastructure ----------
+import concurrent.futures as _cf
+
+_FETCH_WORKERS = int(os.environ.get("FETCH_WORKERS", "20"))
+
+# Each entry: (result_key, function_name).
+# Names are resolved at call time so monkeypatching in tests works correctly.
+_FETCH_PLAN: list[tuple[str, str]] = [
+    ("rrp",          "get_rrp_total_and_counterparties"),
+    ("sofr_effr",    "get_sofr_effr_spread_bps"),
+    ("srf",          "get_srf_usage_total"),
+    ("vix_futures",  "get_vix_futures_m1_m2"),
+    ("sec_lend",     "get_fed_securities_lending"),
+    ("sec_lend_ma",  "get_fed_securities_lending_ma30"),
+    ("pd_net",       "get_primary_dealer_net_ust"),
+    ("hy_oas",       "get_hy_oas"),
+    ("intraday",     "get_intraday_moves_tlt_tnx"),
+    ("micro",        "get_microstructure_flags"),
+    ("move",         "get_move_index"),
+    ("nfci",         "get_nfci"),
+    ("stlfsi",       "get_stlfsi"),
+    ("baa10y",       "get_baa10y_spread"),
+    ("usd_index",    "get_usd_index"),
+    ("jp10y",        "get_jp10y"),
+    ("usdjpy_spot",  "get_usdjpy"),
+    ("usdjpy_pct",   "get_usdjpy_daily_pct"),
+    ("us_jp_spread", "get_us10y_jp10y_spread_bps"),
+    ("tga",          "get_tga_balance"),
+    ("reserves",     "get_bank_reserves"),
+    ("obfr_effr",    "get_obfr_effr_spread_bps"),
+    ("ig_oas",       "get_ig_oas"),
+    ("cp_ted",       "get_cp_ted_spread_bps"),
+    ("s2s10s",       "get_2s10s_bps"),
+    ("s3m10y",       "get_3m10y_bps"),
+    ("real_yield",   "get_10y_real_yield"),
+    ("breakeven",    "get_10y_breakeven"),
+    ("mort_spread",  "get_mortgage_10y_spread_bps"),
+    ("vvix",         "get_vvix"),
+    ("skew",         "get_skew"),
+    ("vix_fe",       "get_vix_front_end"),
+    ("gold",         "get_gold"),
+    ("em_fx",        "get_em_fx_daily_pct"),
+    ("fed_bs",       "get_fed_bs_wow_delta"),
+    ("rrp_wow",      "get_rrp_wow_delta"),
+    ("tga_wow",      "get_tga_wow_delta"),
+    ("sofr90",       "get_sofr90_effr_spread_bps"),
+    ("breadth",      "get_equity_breadth"),
+    ("spy_pcr",      "get_spy_pcr"),
+    ("jgb_vel",      "get_jgb_10y_mom_bps"),
+    ("nikkei",       "get_nikkei_daily_pct"),
+    ("eurjpy",       "get_eurjpy_daily_pct"),
+    ("tga_daily",    "get_tga_daily"),
+    ("sofr_slope",   "get_sofr_policy_slope_bps"),
+    ("fedwatch",     "get_cme_fedwatch_net_cuts"),
+    ("cot",          "get_cot_positioning"),
+    ("auctions",     "get_treasury_auction_health"),
+    ("cliff",        "get_credit_cliff_metrics"),
+    ("ofr_fsi",      "get_ofr_fsi"),
+    ("anfci",        "get_anfci"),
+    ("claims",       "get_initial_claims"),
+    ("vrp",          "get_vol_risk_premium"),
+    ("skew_slope",   "get_skew_slope"),
+    ("cip",          "get_cip_proxy_bps"),
+    ("wti",          "get_wti_weekly_pct"),
+    ("cu_ratio",     "get_copper_gold_ratio"),
+    ("cu_1m",        "get_copper_gold_1m_pct"),
+    ("euro_hy",      "get_euro_hy_oas"),
+    ("emb_lqd",      "get_emb_lqd_spread"),
+    ("finra_ats",    "get_finra_ats_dark_pool_share"),
+    ("ust_fails",    "get_ust_repo_fails"),
+    ("sofr_vol",     "get_sofr_volume_b"),
+    ("sofr_bgcr",    "get_sofr_bgcr_tgcr"),
+    ("bdi",          "get_bdi"),
+    ("bdi_1m",       "get_bdi_1m_pct"),
+    ("cushing",      "get_cushing_inventory_mb"),
+    ("cushing_d",    "get_cushing_wow_delta"),
+    ("withholding",  "get_withholding_tax_wow_pct"),
+    ("gtrends",      "get_google_trends"),
+    ("cfpb",         "get_cfpb_wow_pct"),
+    ("btc_fund",     "get_btc_funding_rate_ann_bps"),
+    ("zori",         "get_zillow_rent_yoy"),
+    ("cpi_shelter",  "get_cpi_shelter_yoy"),
+    ("edgar_gc",     "get_edgar_going_concern"),
+    ("auction_tail", "get_auction_tail_bps"),
+    ("finra_short",  "get_finra_short_ratio"),
+    ("congress",     "get_congressional_trading_clusters"),
+    ("insider",      "get_insider_cluster_count"),
+    ("twitter",      "get_twitter_watch_posts"),
+    ("eia_grid",     "get_eia_grid_demand"),
+    ("kcfsi",        "get_kcfsi"),
+    ("fdic",         "get_fdic_failures_90d"),
+    ("stocktwits",   "get_stocktwits_gme_sentiment"),
+    ("tsa",          "get_tsa_throughput_wow_pct"),
+    ("github_gme",   "get_github_gme_commits"),
+    ("gme_ftd",      "get_gme_ftd"),
+    ("cuts",         "get_cuts_priced_in"),
+    ("bank_stress",  "get_bank_stress_proxy"),
+    ("rev_breadth",  "get_earnings_revision_breadth"),
+    ("news_sent",    "get_financial_news_sentiment"),
+    ("edgar_aud",    "get_edgar_auditor_surge"),
+]
+
+import sys as _sys
+
+def _parallel_fetch() -> dict:
+    """Run all get_* functions concurrently; return {key: result} dict.
+    Functions are resolved by name so monkeypatching in tests is respected."""
+    _mod = _sys.modules[__name__]
+    F: dict[str, Any] = {}
+    with _cf.ThreadPoolExecutor(max_workers=_FETCH_WORKERS, thread_name_prefix="mw_fetch") as ex:
+        futs = {ex.submit(getattr(_mod, fn_name)): key for key, fn_name in _FETCH_PLAN}
+        for fut in _cf.as_completed(futs):
+            key = futs[fut]
+            try:
+                F[key] = fut.result()
+            except Exception as exc:
+                print(f"[fetch] {key} failed: {exc}")
+                F[key] = None
+    return F
+
+
 # ---------- Main ----------
-def _run() -> None:
+def _run() -> dict:
     _t0 = dt.datetime.now(dt.timezone.utc)
-    fetchers._stale_metrics.clear()   # reset per-run staleness tracking
-    rows = []
+    datestamp = _today().strftime("%Y%m%d")
+    fetchers._stale_metrics.clear()
+    rows: list = []
 
-    # RRP
-    rrp     = get_rrp_total_and_counterparties()
-    rrp_sig = score_rrp(rrp["rrp_total"], rrp["rrp_counterparties"])
-    rows.append(["RRP total & counterparties", rrp_sig.level, rrp_sig.detail])
+    F = _parallel_fetch()
 
-    # SOFR–EFFR
-    spread   = get_sofr_effr_spread_bps()
-    sofr_sig = score_sofr_effr(spread)
-    rows.append(["SOFR – EFFR spread", sofr_sig.level, sofr_sig.detail])
+    # ── helpers for safe dict access ──────────────────────────────────────────
+    def _d(key: str, default: dict | None = None) -> dict:
+        v = F.get(key)
+        return v if isinstance(v, dict) else (default or {})
 
-    # SRF
-    srf     = get_srf_usage_total()
-    srf_sig = score_srf(srf)
-    rows.append(["Standing Repo Facility usage", srf_sig.level, srf_sig.detail])
+    def _v(key: str):
+        return F.get(key)
 
-    # VIX curve
-    vixc    = get_vix_futures_m1_m2()
-    vix_sig = score_vix_curve(vixc["m1"], vixc["m2"], fallback=bool(vixc["fallback"]))
-    rows.append(["VIX curve (M1 vs M2)", vix_sig.level, vix_sig.detail])
+    # ── scoring (sequential) ──────────────────────────────────────────────────
 
-    # Fed securities lending (with real MA30)
-    sec_lend_val  = get_fed_securities_lending()
-    sec_lend_ma30 = get_fed_securities_lending_ma30()
-    sec_lend_sig  = score_fed_sec_lending(sec_lend_val, sec_lend_ma30)
-    rows.append(["Fed securities lending", sec_lend_sig.level, sec_lend_sig.detail])
+    rrp = _d("rrp")
+    sig = score_rrp(rrp.get("rrp_total"), rrp.get("rrp_counterparties"))
+    rows.append(["RRP total & counterparties", sig.level, sig.detail])
 
-    # Primary dealer net UST position
-    pd_net = get_primary_dealer_net_ust()
+    sig = score_sofr_effr(_v("sofr_effr"))
+    rows.append(["SOFR – EFFR spread", sig.level, sig.detail])
+
+    sig = score_srf(_v("srf"))
+    rows.append(["Standing Repo Facility usage", sig.level, sig.detail])
+
+    vixc = _d("vix_futures")
+    sig  = score_vix_curve(vixc.get("m1"), vixc.get("m2"), fallback=bool(vixc.get("fallback")))
+    rows.append(["VIX curve (M1 vs M2)", sig.level, sig.detail])
+
+    sig = score_fed_sec_lending(_v("sec_lend"), _v("sec_lend_ma"))
+    rows.append(["Fed securities lending", sig.level, sig.detail])
+
+    pd_net = _v("pd_net")
     if pd_net is None:
         rows.append(["Primary dealer net UST", "N/A", "NY Fed PD stats unavailable"])
     else:
         sig = score_primary_dealer_net(pd_net)
         rows.append(["Primary dealer net UST", sig.level, sig.detail])
 
-    # HY OAS
-    hy     = get_hy_oas()
-    hy_sig = score_hy_oas(hy)
-    rows.append(["HY OAS", hy_sig.level, hy_sig.detail])
+    sig = score_hy_oas(_v("hy_oas"))
+    rows.append(["HY OAS", sig.level, sig.detail])
 
-    # Intraday TLT / UST10y
-    intr     = get_intraday_moves_tlt_tnx()
-    intr_sig = score_intraday_rates_moves(intr["tlt_pct"], intr["tnx_bps"])
-    rows.append(["TLT & UST10y intraday", intr_sig.level, intr_sig.detail])
+    intr = _d("intraday")
+    sig  = score_intraday_rates_moves(intr.get("tlt_pct"), intr.get("tnx_bps"))
+    rows.append(["TLT & UST10y intraday", sig.level, sig.detail])
 
-    # Microstructure
-    micro     = get_microstructure_flags()
-    micro_sig = score_microstructure(micro)
-    rows.append(["Exchange microstructure", micro_sig.level, micro_sig.detail])
+    sig = score_microstructure(_d("micro"))
+    rows.append(["Exchange microstructure", sig.level, sig.detail])
 
-    # FRED macro stress indicators
-    move      = get_move_index()
-    nfci      = get_nfci()
-    stlfsi    = get_stlfsi()
-    baa10y    = get_baa10y_spread()
-    usd_index = get_usd_index()
-
-    sig = score_move(move)
+    move = _v("move")
+    sig  = score_move(move)
     rows.append(["MOVE (Treasury volatility)", sig.level, sig.detail])
 
-    sig = score_nfci(nfci)
+    sig = score_nfci(_v("nfci"))
     rows.append(["NFCI (financial conditions)", sig.level, sig.detail])
 
-    sig = score_stlfsi(stlfsi)
+    sig = score_stlfsi(_v("stlfsi"))
     rows.append(["STLFSI4 (financial stress)", sig.level, sig.detail])
 
-    sig = score_baa10y(baa10y)
+    sig = score_baa10y(_v("baa10y"))
     rows.append(["Baa–10Y spread (credit risk)", sig.level, sig.detail])
 
-    sig = score_usd_index(usd_index)
+    sig = score_usd_index(_v("usd_index"))
     rows.append(["USD index (DTWEXBGS)", sig.level, sig.detail])
 
-    # Japan / carry trade
-    jp10y = get_jp10y()
-    sig = score_jp10y(jp10y)
+    sig = score_jp10y(_v("jp10y"))
     rows.append(["Japan 10Y (JGB10)", sig.level, sig.detail])
 
-    usdjpy_spot = get_usdjpy()
-    usdjpy_pct  = get_usdjpy_daily_pct()
-    sig = score_usdjpy(usdjpy_pct, usdjpy_spot)
+    sig = score_usdjpy(_v("usdjpy_pct"), _v("usdjpy_spot"))
     rows.append(["USD/JPY (carry proxy)", sig.level, sig.detail])
 
-    us_jp_spread = get_us10y_jp10y_spread_bps()
-    sig = score_us_jp_spread(us_jp_spread)
+    sig = score_us_jp_spread(_v("us_jp_spread"))
     rows.append(["US10Y–JP10Y spread", sig.level, sig.detail])
 
-    # --- Reserve plumbing ---
-    sig = score_tga(get_tga_balance())
+    sig = score_tga(_v("tga"))
     rows.append(["TGA balance", sig.level, sig.detail])
 
-    sig = score_bank_reserves(get_bank_reserves())
+    sig = score_bank_reserves(_v("reserves"))
     rows.append(["Bank reserves (WRESBAL)", sig.level, sig.detail])
 
-    sig = score_obfr_effr(get_obfr_effr_spread_bps())
+    sig = score_obfr_effr(_v("obfr_effr"))
     rows.append(["OBFR–EFFR spread", sig.level, sig.detail])
 
-    # --- Credit ---
-    sig = score_ig_oas(get_ig_oas())
+    sig = score_ig_oas(_v("ig_oas"))
     rows.append(["IG OAS (BAMLC0A0CM)", sig.level, sig.detail])
 
-    sig = score_cp_ted(get_cp_ted_spread_bps())
+    sig = score_cp_ted(_v("cp_ted"))
     rows.append(["CP–T-bill spread (TED proxy)", sig.level, sig.detail])
 
-    # --- Yield curve ---
-    sig = score_yield_curve(get_2s10s_bps(), "2s10s")
+    sig = score_yield_curve(_v("s2s10s"), "2s10s")
     rows.append(["2s10s yield curve", sig.level, sig.detail])
 
-    sig = score_yield_curve(get_3m10y_bps(), "3m10y")
+    sig = score_yield_curve(_v("s3m10y"), "3m10y")
     rows.append(["3m10y yield curve", sig.level, sig.detail])
 
-    # --- Real rates / inflation ---
-    sig = score_real_yield(get_10y_real_yield())
+    real_yield = _v("real_yield")
+    sig = score_real_yield(real_yield)
     rows.append(["10Y TIPS real yield", sig.level, sig.detail])
 
-    sig = score_breakeven(get_10y_breakeven())
+    sig = score_breakeven(_v("breakeven"))
     rows.append(["10Y breakeven inflation", sig.level, sig.detail])
 
-    sig = score_mortgage_spread(get_mortgage_10y_spread_bps())
+    sig = score_mortgage_spread(_v("mort_spread"))
     rows.append(["30Y Mortgage–10Y spread", sig.level, sig.detail])
 
-    # --- Vol / tail risk ---
-    sig = score_vvix(get_vvix())
+    sig = score_vvix(_v("vvix"))
     rows.append(["VVIX (vol-of-VIX)", sig.level, sig.detail])
 
-    sig = score_skew(get_skew())
+    sig = score_skew(_v("skew"))
     rows.append(["SKEW (tail risk)", sig.level, sig.detail])
 
-    # --- VIX front-end term structure ---
-    vfe = get_vix_front_end()
-    sig = score_vix_front_end(vfe["vix9d"], vfe["vix_spot"], vfe["vix1d"])
+    vfe = _d("vix_fe")
+    sig = score_vix_front_end(vfe.get("vix9d"), vfe.get("vix_spot"), vfe.get("vix1d"))
     rows.append(["VIX front-end (VIX9D/VIX1D)", sig.level, sig.detail])
 
-    # --- MOVE/VIX divergence (bond vol vs equity vol) ---
-    sig = score_move_vix_ratio(move, vfe["vix_spot"] or vixc.get("m1"))
+    sig = score_move_vix_ratio(move, vfe.get("vix_spot") or vixc.get("m1"))
     rows.append(["MOVE/VIX ratio", sig.level, sig.detail])
 
-    # --- Gold vs real yields ---
-    gold         = get_gold()
-    real_yield_g = get_10y_real_yield()
-    sig = score_gold(gold["price"], real_yield_g, gold["pct_chg"])
+    gold = _d("gold")
+    sig  = score_gold(gold.get("price"), real_yield, gold.get("pct_chg"))
     rows.append(["Gold vs real yields", sig.level, sig.detail])
 
-    # --- EM FX stress ---
-    em_fx = get_em_fx_daily_pct()
-    sig = score_em_fx_stress(em_fx["usdtry"], em_fx["usdbrl"])
+    em_fx = _d("em_fx")
+    sig   = score_em_fx_stress(em_fx.get("usdtry"), em_fx.get("usdbrl"))
     rows.append(["EM FX stress (TRY/BRL)", sig.level, sig.detail])
 
-    # --- Liquidity velocity (WoW deltas) ---
-    sig = score_fed_bs_delta(get_fed_bs_wow_delta())
+    sig = score_fed_bs_delta(_v("fed_bs"))
     rows.append(["Fed balance sheet WoW delta", sig.level, sig.detail])
 
-    sig = score_rrp_wow(get_rrp_wow_delta())
+    sig = score_rrp_wow(_v("rrp_wow"))
     rows.append(["RRP weekly velocity", sig.level, sig.detail])
 
-    sig = score_tga_wow(get_tga_wow_delta())
+    sig = score_tga_wow(_v("tga_wow"))
     rows.append(["TGA weekly velocity", sig.level, sig.detail])
 
-    # --- FRA-OIS proxy ---
-    sig = score_sofr90_ois_proxy(get_sofr90_effr_spread_bps())
+    sig = score_sofr90_ois_proxy(_v("sofr90"))
     rows.append(["FRA-OIS proxy (SOFR90-EFFR)", sig.level, sig.detail])
 
-    # --- Equity breadth ---
-    breadth = get_equity_breadth()
+    breadth = _d("breadth")
     sig = score_equity_breadth(
-        breadth["rsp_spy_ratio"], breadth["rsp_spy_1m_pct"], breadth["iwm_spy_1m_pct"],
+        breadth.get("rsp_spy_ratio"), breadth.get("rsp_spy_1m_pct"), breadth.get("iwm_spy_1m_pct"),
     )
     rows.append(["Equity breadth (RSP/SPY & IWM/SPY)", sig.level, sig.detail])
 
-    # --- SPY put/call ratio ---
-    sig = score_spy_pcr(get_spy_pcr())
+    sig = score_spy_pcr(_v("spy_pcr"))
     rows.append(["SPY put/call ratio", sig.level, sig.detail])
 
-    # --- Japan carry cluster ---
-    sig = score_jgb_velocity(get_jgb_10y_mom_bps())
+    sig = score_jgb_velocity(_v("jgb_vel"))
     rows.append(["JGB 10Y velocity (MoM bps)", sig.level, sig.detail])
 
-    sig = score_nikkei(get_nikkei_daily_pct())
+    sig = score_nikkei(_v("nikkei"))
     rows.append(["Nikkei 225 (carry proxy)", sig.level, sig.detail])
 
-    sig = score_eurjpy_carry(get_eurjpy_daily_pct())
+    sig = score_eurjpy_carry(_v("eurjpy"))
     rows.append(["EUR/JPY (broad yen signal)", sig.level, sig.detail])
 
-    # --- Premium-data stubs ---
     rows.append(["Cross-currency basis", "N/A",
                  "USD/JPY 3M & EUR/USD basis swaps — requires Bloomberg/Refinitiv"])
 
-    # === NEW PHASES ===
-
-    # Phase 10: TGA daily (fiscaldata.treasury.gov — lower lag than FRED)
-    tga_daily = get_tga_daily()
-    sig = score_tga_daily(tga_daily)
+    sig = score_tga_daily(_v("tga_daily"))
     rows.append(["TGA balance (daily)", sig.level, sig.detail])
 
-    # Phase 2: Implied policy path (SOFR curve + FedWatch futures combined)
-    sig = score_rate_expectations(get_sofr_policy_slope_bps(), get_cme_fedwatch_net_cuts())
+    sig = score_rate_expectations(_v("sofr_slope"), _v("fedwatch"))
     rows.append(["Rate expectations (SOFR/FedWatch)", sig.level, sig.detail])
 
-    # Phase 3: CFTC COT positioning
-    cot = get_cot_positioning()
+    cot = _d("cot")
     cot_labels = {
         "10Y_Treas": "COT: 10Y Treasury spec net",
         "JPY":       "COT: JPY spec net",
@@ -398,192 +467,147 @@ def _run() -> None:
         "EUR":       "COT: EUR spec net",
     }
     for cot_key, metric_name in cot_labels.items():
-        d = cot.get(cot_key, {"net": None, "zscore": None})
-        sig = score_cot(cot_key, d["net"], d["zscore"])
+        d = cot.get(cot_key) or {"net": None, "zscore": None}
+        sig = score_cot(cot_key, d.get("net"), d.get("zscore"))
         rows.append([metric_name, sig.level, sig.detail])
 
-    # Phase 4: Treasury auction health
-    auctions = get_treasury_auction_health()
+    auctions = _d("auctions")
     for tenor in ["2Y", "10Y", "30Y"]:
-        a = auctions.get(tenor, {})
+        a = auctions.get(tenor) or {}
         sig = score_auction(tenor, a.get("btc"), a.get("indirect_pct"))
         rows.append([f"Auction health: {tenor}", sig.level, sig.detail])
 
-    # Phase 5: Credit cliff
-    cliff = get_credit_cliff_metrics()
+    cliff      = _d("cliff")
     cliff_sigs = score_credit_cliff(cliff)
-    cliff_names = [
-        "BBB OAS (fallen-angel cliff)",
-        "CCC/BB OAS ratio",
-        "C&I loan tightening",
-    ]
-    for name, s in zip(cliff_names, cliff_sigs):
+    for name, s in zip(["BBB OAS (fallen-angel cliff)", "CCC/BB OAS ratio", "C&I loan tightening"], cliff_sigs):
         rows.append([name, s.level, s.detail])
 
-    # Phase 6: Additional stress indices
-    sig = score_ofr_fsi(get_ofr_fsi())
+    sig = score_ofr_fsi(_v("ofr_fsi"))
     rows.append(["OFR Financial Stress Index", sig.level, sig.detail])
 
-    sig = score_anfci(get_anfci())
+    sig = score_anfci(_v("anfci"))
     rows.append(["ANFCI (adj. fin. conditions)", sig.level, sig.detail])
 
-    # Phase 7: Labor
-    claims = get_initial_claims()
-    sig = score_initial_claims(claims["icsa"], claims["ic4wma"])
+    claims = _d("claims")
+    sig = score_initial_claims(claims.get("icsa"), claims.get("ic4wma"))
     rows.append(["Initial jobless claims", sig.level, sig.detail])
 
-    # Phase 8: Options flow upgrade
-    sig = score_vol_risk_premium(get_vol_risk_premium())
+    sig = score_vol_risk_premium(_v("vrp"))
     rows.append(["Vol risk premium (VIX/RV)", sig.level, sig.detail])
 
-    sig = score_skew_slope(get_skew_slope())
+    sig = score_skew_slope(_v("skew_slope"))
     rows.append(["SPX skew slope", sig.level, sig.detail])
 
-    # Phase 9: CIP proxy
-    sig = score_cip_proxy(get_cip_proxy_bps())
+    sig = score_cip_proxy(_v("cip"))
     rows.append(["CIP deviation (USD/JPY)", sig.level, sig.detail])
 
-    # Phase 11: Commodities
-    sig = score_wti(get_wti_weekly_pct())
+    sig = score_wti(_v("wti"))
     rows.append(["WTI crude 5d move", sig.level, sig.detail])
 
-    cu_ratio = get_copper_gold_ratio()
-    cu_1m    = get_copper_gold_1m_pct()
-    sig = score_copper_gold(cu_ratio, cu_1m)
+    sig = score_copper_gold(_v("cu_ratio"), _v("cu_1m"))
     rows.append(["Copper/Gold ratio", sig.level, sig.detail])
 
-    # Phase 12: Sovereign stress
-    sig = score_euro_hy(get_euro_hy_oas())
+    sig = score_euro_hy(_v("euro_hy"))
     rows.append(["Euro HY OAS", sig.level, sig.detail])
 
-    sig = score_emb_lqd(get_emb_lqd_spread())
+    sig = score_emb_lqd(_v("emb_lqd"))
     rows.append(["EMB–LQD 1M return spread", sig.level, sig.detail])
 
-    # Phase 13: FINRA ATS dark pool (data published weekly, ~1-week lag)
-    rows.append(["FINRA ATS dark pool share", "N/A",
-                 "otctransparency.finra.org — weekly file, implement parse in next iteration"])
+    sig = score_finra_ats_dark_pool(_v("finra_ats"))
+    rows.append(["FINRA ATS dark pool share", sig.level, sig.detail])
 
-    # Fix 6: UST repo fails (NY Fed)
-    sig = score_ust_repo_fails(get_ust_repo_fails())
+    sig = score_ust_repo_fails(_v("ust_fails"))
     rows.append(["UST repo fails", sig.level, sig.detail])
 
-    # NY Fed reference rates: SOFR volume + spread metrics
-    sofr_vol = get_sofr_volume_b()
-    sig = score_sofr_volume(sofr_vol)
+    sig = score_sofr_volume(_v("sofr_vol"))
     rows.append(["SOFR daily volume", sig.level, sig.detail])
 
-    gcr = get_sofr_bgcr_tgcr()
-    sig = score_sofr_bgcr_spread(gcr["sofr"], gcr["bgcr"])
+    gcr = _d("sofr_bgcr")
+    sig = score_sofr_bgcr_spread(gcr.get("sofr"), gcr.get("bgcr"))
     rows.append(["SOFR–BGCR spread", sig.level, sig.detail])
 
-    sig = score_bgcr_tgcr_spread(gcr["bgcr"], gcr["tgcr"])
+    sig = score_bgcr_tgcr_spread(gcr.get("bgcr"), gcr.get("tgcr"))
     rows.append(["BGCR–TGCR spread", sig.level, sig.detail])
 
-    # === OSINT / ALT DATA (Parts B1–B8) ===
-
-    # B1: Baltic Dry Index
-    bdi_val    = get_bdi()
-    bdi_1m     = get_bdi_1m_pct()
-    sig = score_bdi(bdi_val, bdi_1m)
+    sig = score_bdi(_v("bdi"), _v("bdi_1m"))
     rows.append(["Baltic Dry Index (BDI)", sig.level, sig.detail])
 
-    # B2: Cushing crude inventory
-    cushing_mb    = get_cushing_inventory_mb()
-    cushing_delta = get_cushing_wow_delta()
-    sig = score_cushing(cushing_mb, cushing_delta)
+    sig = score_cushing(_v("cushing"), _v("cushing_d"))
     rows.append(["Cushing crude inventory", sig.level, sig.detail])
 
-    # B3: DTS withholding taxes
-    sig = score_withholding(get_withholding_tax_wow_pct())
+    sig = score_withholding(_v("withholding"))
     rows.append(["Withheld tax receipts WoW%", sig.level, sig.detail])
 
-    # B4: Google Trends (cached; slow on first run)
-    gt_scores = get_google_trends()
-    sig = score_google_trends(gt_scores)
+    sig = score_google_trends(_d("gtrends"))
     rows.append(["Google Trends stress signal", sig.level, sig.detail])
 
-    # B5: CFPB bank complaints
-    sig = score_cfpb(get_cfpb_wow_pct())
+    sig = score_cfpb(_v("cfpb"))
     rows.append(["CFPB bank complaint surge", sig.level, sig.detail])
 
-    # B6: BTC perp funding
-    sig = score_btc_funding(get_btc_funding_rate_ann_bps())
+    sig = score_btc_funding(_v("btc_fund"))
     rows.append(["BTC perp funding rate", sig.level, sig.detail])
 
-    # B7: Zillow ZORI rent lead
-    zori_yoy = get_zillow_rent_yoy()
-    cpi_yoy  = get_cpi_shelter_yoy()
-    sig = score_zillow_lead(zori_yoy, cpi_yoy)
+    sig = score_zillow_lead(_v("zori"), _v("cpi_shelter"))
     rows.append(["Zillow rent vs CPI shelter lead", sig.level, sig.detail])
 
-    # B8: EDGAR going concern count
-    gc_data = get_edgar_going_concern()
-    sig = score_edgar_going_concern(gc_data)
+    sig = score_edgar_going_concern(_d("edgar_gc"))
     rows.append(["SEC going concern filings (30d)", sig.level, sig.detail])
 
-    # === Phase A1: Treasury auction tail ===
-    sig = score_auction_tail(get_auction_tail_bps())
+    sig = score_auction_tail(_d("auction_tail"))
     rows.append(["Auction tail (2Y/10Y/30Y)", sig.level, sig.detail])
 
-    # === Phase A4: FINRA short volume ===
-    sig = score_finra_short_ratio(get_finra_short_ratio())
+    sig = score_finra_short_ratio(_d("finra_short"))
     rows.append(["FINRA short ratio (S&P basket)", sig.level, sig.detail])
 
-    # === Phase A5: Form 4 insider clusters ===
-    sig = score_insider_clusters(get_insider_cluster_count())
+    sig = score_congressional_trading(_d("congress"))
+    rows.append(["Congressional trading clusters", sig.level, sig.detail])
+
+    sig = score_insider_clusters(_d("insider"))
     rows.append(["Form 4 insider clusters", sig.level, sig.detail])
 
-    # === Phase B1: Twitter/X watch ===
-    sig = score_twitter_watch(get_twitter_watch_posts())
+    sig = score_twitter_watch(_d("twitter"))
     rows.append(["RC/DFV/Burry tweet watch", sig.level, sig.detail])
 
-    # === Phase B2: EIA grid demand ===
-    sig = score_grid_demand(get_eia_grid_demand())
+    sig = score_grid_demand(_d("eia_grid"))
     rows.append(["Power grid demand YoY (EIA)", sig.level, sig.detail])
 
-    # === Phase D: OSINT expansion ===
-    sig = score_kcfsi(get_kcfsi())
+    sig = score_kcfsi(_v("kcfsi"))
     rows.append(["KCFSI (Kansas City FSI)", sig.level, sig.detail])
 
-    sig = score_fdic_failures(get_fdic_failures_90d())
+    sig = score_fdic_failures(_v("fdic"))
     rows.append(["FDIC bank failures (90d)", sig.level, sig.detail])
 
-    sig = score_stocktwits_gme(get_stocktwits_gme_sentiment())
+    sig = score_stocktwits_gme(_v("stocktwits"))
     rows.append(["StockTwits GME bullish%", sig.level, sig.detail])
 
-    sig = score_tsa_throughput(get_tsa_throughput_wow_pct())
+    sig = score_tsa_throughput(_v("tsa"))
     rows.append(["TSA throughput WoW%", sig.level, sig.detail])
 
-    sig = score_github_gme(get_github_gme_commits())
+    sig = score_github_gme(_v("github_gme"))
     rows.append(["GitHub GME commits (30d)", sig.level, sig.detail])
 
-    sig = score_gme_ftd(get_gme_ftd())
+    sig = score_gme_ftd(_d("gme_ftd"))
     rows.append(["GME FTD daily", sig.level, sig.detail])
 
-    # === Phase 3A: Cuts priced in ===
-    sig = score_cuts_priced_in(get_cuts_priced_in())
+    sig = score_cuts_priced_in(_v("cuts"))
     rows.append(["Cuts priced in (3M)", sig.level, sig.detail])
 
-    # === Phase 3B: Bank stress proxy ===
-    sig = score_bank_stress_proxy(get_bank_stress_proxy())
+    sig = score_bank_stress_proxy(_d("bank_stress"))
     rows.append(["Bank stress proxy (XLF IV/RV)", sig.level, sig.detail])
 
-    # === Phase 3C: Earnings revision breadth ===
-    sig = score_revision_breadth(get_earnings_revision_breadth())
+    sig = score_revision_breadth(_v("rev_breadth"))
     rows.append(["Earnings revision breadth", sig.level, sig.detail])
 
-    # === Kali-2A: Financial news RSS sentiment ===
-    sig = score_financial_news_sentiment(get_financial_news_sentiment())
+    sig = score_financial_news_sentiment(_d("news_sent"))
     rows.append(["Financial news sentiment (RSS)", sig.level, sig.detail])
 
-    # === Kali-2C: EDGAR auditor/entity surge ===
-    sig = score_edgar_auditor_surge(get_edgar_auditor_surge())
+    sig = score_edgar_auditor_surge(_d("edgar_aud"))
     rows.append(["EDGAR going-concern entity surge", sig.level, sig.detail])
 
     # ---------- Assemble DataFrame ----------
     df = pd.DataFrame(rows, columns=["Metric", "Signal", "Details"])
 
-    csv_path = os.path.join(DATA_DIR, f"{DATESTAMP}_market_snapshot.csv")
+    csv_path = os.path.join(DATA_DIR, f"{datestamp}_market_snapshot.csv")
     df.to_csv(csv_path, index=False)
 
     # ---------- Persist to DB ----------
@@ -621,7 +645,7 @@ def _run() -> None:
     md.append("")
     md.append(f"**Summary:** RED={reds}, AMBER={ambers}, GREEN={greens}")
 
-    md_path = os.path.join(REPORT_DIR, f"{DATESTAMP}_market_report.md")
+    md_path = os.path.join(REPORT_DIR, f"{datestamp}_market_report.md")
     with open(md_path, "w", encoding="utf-8") as f:
         f.write("\n".join(md))
 
@@ -647,19 +671,23 @@ def _run() -> None:
     }
     _logs_dir = os.path.join(ROOT, "logs")
     os.makedirs(_logs_dir, exist_ok=True)
-    _log_path = os.path.join(_logs_dir, f"{DATESTAMP}_run.json")
+    _log_path = os.path.join(_logs_dir, f"{datestamp}_run.json")
     with open(_log_path, "w", encoding="utf-8") as _f:
         json.dump(_run_meta, _f, indent=2)
     _heartbeat = os.path.join(ROOT, ".last_run.json")
     with open(_heartbeat, "w", encoding="utf-8") as _f:
         json.dump(_run_meta, _f, indent=2)
     print(f"Run log: {_log_path} ({_duration:.1f}s)")
+    return _run_meta
 
 def main() -> None:
     if not _acquire_lock():
         sys.exit(1)
     try:
-        _run()
+        if os.environ.get("DB_INTEGRITY_CHECK") == "1":
+            db_integrity_check(verbose=True)
+        run_meta = _run()
+        dispatch_alerts(run_meta, DB_PATH)
     finally:
         _release_lock()
 

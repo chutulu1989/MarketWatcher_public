@@ -15,6 +15,15 @@ markers     = [
     "integration: requires live network or real DB",
 ]
 
+[tool.coverage.run]
+source = ["scorers", "db", "market_dashboard"]
+omit   = ["tests/*", "dashboard/*", "fetchers.py", "tools/*", "config.py"]
+
+[tool.coverage.report]
+fail_under   = 80
+show_missing = true
+skip_covered = false
+
 [tool.mypy]
 python_version      = "3.11"
 strict              = false

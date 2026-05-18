@@ -26,6 +26,7 @@ __all__ = [
     "score_bdi", "score_withholding", "score_cfpb", "score_btc_funding",
     "score_zillow_lead", "score_edgar_going_concern", "score_auction_tail",
     "score_congressional_trading", "score_fomc_tone", "score_finra_short_ratio",
+    "score_finra_ats_dark_pool",
     "score_insider_clusters", "score_twitter_watch", "score_grid_demand",
     "score_reddit_sentiment", "score_ais_traffic", "score_cpi_basket",
     "score_underwear_index", "score_bee_colony", "score_kcfsi",
@@ -197,9 +198,8 @@ def score_intraday_rates_moves(tlt_pct: Optional[float], tnx_bps: Optional[float
     return Signal(level, ", ".join(notes))
 
 def score_microstructure(micro: Dict[str, Any]) -> Signal:
-    if not micro or (micro.get("odd_closes") is None and micro.get("dark_pool_premium") is None):
-        return Signal("N/A", micro.get("notes", "Microstructure not wired"))
-    return Signal("GREEN", "No flagged conditions (stub)")
+    notes = micro.get("notes", "") if micro else ""
+    return Signal("N/A", notes or "DATA-GAP: requires Polygon/FINRA paid feed")
 
 def score_usdjpy(daily_pct: float | None, spot: float | None) -> Signal:
     """
@@ -969,6 +969,18 @@ def score_finra_short_ratio(data: Dict[str, Any]) -> Signal:
         return Signal("RED",   detail + " (extreme short pressure)")
     if pct >= 52.0:
         return Signal("AMBER", detail + " (elevated)")
+    return Signal("GREEN", detail)
+
+def score_finra_ats_dark_pool(share: Optional[float]) -> Signal:
+    """ATS (dark pool) share of total US equity volume. Normal band ~35-42%."""
+    if share is None:
+        return Signal("N/A", "FINRA ATS dark pool share unavailable (weekly lag — otctransparency.finra.org)")
+    pct = share * 100 if share <= 1.0 else share
+    detail = f"ATS dark pool share: {pct:.1f}% of US equity volume"
+    if pct > 45:
+        return Signal("RED",   detail + " (unusual surge — liquidity shifting to dark)")
+    if pct > 42:
+        return Signal("AMBER", detail + " (above 35-42% historical norm)")
     return Signal("GREEN", detail)
 
 def score_insider_clusters(data: Dict[str, Any]) -> Signal:

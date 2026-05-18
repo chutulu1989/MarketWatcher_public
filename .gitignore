@@ -12,6 +12,8 @@ __pycache__/
 *.py[cod]
 *.pyo
 .pytest_cache/
+.coverage
+htmlcov/
 
 # Data & reports (historical snapshots — large, regenerable from a run)
 data/

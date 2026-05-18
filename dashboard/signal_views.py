@@ -971,3 +971,615 @@ def render_cooccurrence(all_df: pd.DataFrame, categories: dict) -> None:
         f"<tbody>{rows_html}</tbody></table>"
     )
     st.markdown(html, unsafe_allow_html=True)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 7.  SCORE WATERFALL
+# ─────────────────────────────────────────────────────────────────────────────
+def render_score_waterfall(latest_df: pd.DataFrame, categories: dict,
+                           category_weights: dict, known_stubs: frozenset) -> None:
+    """Horizontal waterfall: per-category and per-metric contribution to composite score."""
+    st.markdown(_section("SCORE WATERFALL — COMPOSITE SCORE DECOMPOSITION"), unsafe_allow_html=True)
+
+    if latest_df.empty:
+        st.info("No data available.")
+        return
+
+    lk = dict(zip(latest_df["Metric"], latest_df["Signal"]))
+
+    # ── Category-level contributions ─────────────────────────────────────────
+    cat_data: list[dict] = []
+    total_w = total_s = 0.0
+    for cat, metrics in categories.items():
+        w   = category_weights.get(cat, 1.0)
+        pts = cnt = 0
+        for m in metrics:
+            if m in known_stubs:
+                continue
+            p = _SIG_PTS.get(lk.get(m, "N/A"), 0)
+            pts += p
+            cnt += 1
+            total_w += w
+            total_s += w * p
+        cat_score = int(pts / max(cnt, 1))
+        contrib   = round(w * cat_score / 100, 2)
+        cat_data.append({"cat": cat, "weight": w, "score": cat_score,
+                         "contrib": contrib, "cnt": cnt})
+
+    composite = int(total_s / max(total_w, 1))
+    cat_data.sort(key=lambda x: -x["contrib"])
+
+    def _bar_color(score: int) -> str:
+        if score >= 55:
+            return _OB["red"]
+        if score >= 30:
+            return _OB["amber"]
+        if score >= 10:
+            return "#7aa0bc"
+        return _OB["na"]
+
+    fig_cat = go.Figure(go.Bar(
+        x=[d["contrib"] for d in cat_data],
+        y=[d["cat"] for d in cat_data],
+        orientation="h",
+        marker_color=[_bar_color(d["score"]) for d in cat_data],
+        text=[f"w={d['weight']}  score={d['score']}" for d in cat_data],
+        textposition="outside",
+        textfont=dict(size=9, color=_OB["text_dim"]),
+        hovertemplate="<b>%{y}</b><br>Contribution: %{x:.2f}<extra></extra>",
+    ))
+    fig_cat.add_vline(x=composite / 100, line_dash="dot",
+                      line_color=_OB["accent"], line_width=1.5,
+                      annotation_text=f"composite {composite}",
+                      annotation_font_color=_OB["accent"],
+                      annotation_position="top right")
+    fig_cat.update_layout(
+        **_dark_layout(
+            height=max(280, len(cat_data) * 26 + 60),
+            xaxis=dict(title="Weighted contribution", gridcolor=_OB["border"],
+                       zeroline=True, zerolinecolor="#214666"),
+            yaxis=dict(gridcolor=_OB["border"], zeroline=False, autorange="reversed",
+                       tickfont=dict(size=10)),
+            margin=dict(l=180, r=80, t=30, b=30),
+            showlegend=False,
+        )
+    )
+    st.plotly_chart(fig_cat, use_container_width=True, config=_plot_cfg())
+
+    # ── Metric-level breakdown for top 3 categories ──────────────────────────
+    st.markdown(_section("METRIC BREAKDOWN — TOP CONTRIBUTING CATEGORIES"), unsafe_allow_html=True)
+    top3 = [d["cat"] for d in cat_data[:3]]
+    max_contrib = max((d["contrib"] for d in cat_data), default=1) or 1
+
+    for cat in top3:
+        metrics = categories.get(cat, [])
+        w       = category_weights.get(cat, 1.0)
+        n_m     = max(len([m for m in metrics if m not in known_stubs]), 1)
+        m_rows: list[dict] = []
+        for m in metrics:
+            if m in known_stubs:
+                continue
+            sig  = lk.get(m, "N/A")
+            pts  = _SIG_PTS.get(sig, 0)
+            m_rows.append({"metric": m, "signal": sig, "pts": pts,
+                           "contrib": round(w * pts / 100 / n_m, 3)})
+        m_rows.sort(key=lambda x: -x["pts"])
+
+        rows_html2 = ""
+        for r in m_rows:
+            sc    = _SIG_COLOR.get(r["signal"], _OB["na"])
+            bar_w = max(2, int(r["contrib"] / max_contrib * 120))
+            rows_html2 += (
+                f"<tr>"
+                f"<td style='padding:2px 8px;color:{_OB['text']};'>{r['metric']}</td>"
+                f"<td style='padding:2px 8px;color:{sc};font-weight:bold;'>{r['signal']}</td>"
+                f"<td style='padding:2px 8px;'>"
+                f"<div style='background:{sc};width:{bar_w}px;height:5px;border-radius:2px;'></div>"
+                f"</td>"
+                f"<td style='padding:2px 8px;color:{_OB['text_dim']};'>{r['contrib']:.3f}</td>"
+                f"</tr>"
+            )
+        bdr   = _OB['border']
+        t_lbl = _OB['text_label']
+        acc   = _OB['accent']
+        st.markdown(
+            f"<div style='margin-bottom:10px;'>"
+            f"<div style='color:{acc};font-size:10px;letter-spacing:1px;"
+            f"margin-bottom:4px;'>{cat} (w={w})</div>"
+            f"<table style='width:100%;border-collapse:collapse;"
+            f"font-family:\"Roboto Mono\",monospace;font-size:10px;'>"
+            f"<thead><tr style='color:{t_lbl};border-bottom:1px solid {bdr};'>"
+            f"<th style='text-align:left;padding:2px 8px;'>METRIC</th>"
+            f"<th style='text-align:left;padding:2px 8px;'>SIGNAL</th>"
+            f"<th style='padding:2px 8px;'>BAR</th>"
+            f"<th style='text-align:left;padding:2px 8px;'>CONTRIB</th>"
+            f"</tr></thead>"
+            f"<tbody>{rows_html2}</tbody></table></div>",
+            unsafe_allow_html=True,
+        )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 8.  LEAD / LAG EXPLORER
+# ─────────────────────────────────────────────────────────────────────────────
+def render_lead_lag(all_df: pd.DataFrame, categories: dict) -> None:
+    """Cross-correlation between two metric signal series across ±N day lag."""
+    st.markdown(_section("LEAD / LAG EXPLORER — CROSS-CORRELATION BETWEEN METRICS"), unsafe_allow_html=True)
+
+    if all_df.empty:
+        st.info("No data available.")
+        return
+
+    all_metrics = sorted(all_df["Metric"].unique().tolist())
+
+    col_a, col_b, col_lag = st.columns([3, 3, 1])
+    with col_a:
+        metric_a = st.selectbox("Metric A (potential leader)", all_metrics,
+                                index=0, key="_sv_ll_a")
+    with col_b:
+        metric_b = st.selectbox("Metric B (potential follower)", all_metrics,
+                                index=1, key="_sv_ll_b")
+    with col_lag:
+        max_lag = st.slider("Max lag (days)", 5, 60, 30, key="_sv_ll_lag")
+
+    if metric_a == metric_b:
+        st.warning("Select two different metrics.")
+        return
+
+    pivot = all_df[all_df["Metric"].isin([metric_a, metric_b])].pivot_table(
+        index="Date", columns="Metric", values="Signal", aggfunc="first"
+    )
+    pivot = pivot.sort_index()
+
+    if metric_a not in pivot.columns or metric_b not in pivot.columns:
+        st.warning("Insufficient data for one or both metrics.")
+        return
+
+    sa = pivot[metric_a].map(lambda v: _SIG_RANK.get(v, 0) if pd.notna(v) else 0)
+    sb = pivot[metric_b].map(lambda v: _SIG_RANK.get(v, 0) if pd.notna(v) else 0)
+
+    lags  = list(range(-max_lag, max_lag + 1))
+    corrs: list[float] = []
+    n     = len(sa)
+    sa_arr = sa.values.astype(float)
+    sb_arr = sb.values.astype(float)
+    sa_c   = sa_arr - sa_arr.mean()
+    sb_c   = sb_arr - sb_arr.mean()
+    sa_std = float(sa_c.std())
+    sb_std = float(sb_c.std())
+
+    for lag in lags:
+        if sa_std < 1e-9 or sb_std < 1e-9:
+            corrs.append(0.0)
+            continue
+        if lag >= 0:
+            a_s = sa_c[lag:]
+            b_s = sb_c[:n - lag] if lag > 0 else sb_c
+        else:
+            a_s = sa_c[:n + lag]
+            b_s = sb_c[-lag:]
+        if len(a_s) == 0:
+            corrs.append(0.0)
+        else:
+            corrs.append(float((a_s * b_s).sum() / (sa_std * sb_std * len(a_s))))
+
+    peak_idx  = max(range(len(corrs)), key=lambda i: abs(corrs[i]))
+    peak_lag  = lags[peak_idx]
+    peak_corr = corrs[peak_idx]
+
+    bar_colors = [
+        _OB["red"] if c > 0.3 else (_OB["amber"] if c > 0.1 else
+        (_OB["green"] if c < -0.1 else _OB["na"]))
+        for c in corrs
+    ]
+
+    fig = go.Figure()
+    fig.add_bar(x=lags, y=corrs, marker_color=bar_colors,
+                hovertemplate="Lag %{x}d: r=%{y:.3f}<extra></extra>")
+    fig.add_hline(y=0, line_color=_OB["border"], line_width=1)
+    fig.add_vline(x=0, line_dash="dot", line_color=_OB["text_dim"], line_width=1)
+    if peak_lag != 0:
+        fig.add_vline(x=peak_lag, line_dash="dash",
+                      line_color=_OB["accent"], line_width=1.5,
+                      annotation_text=f"peak lag={peak_lag}d r={peak_corr:.2f}",
+                      annotation_font_color=_OB["accent"],
+                      annotation_position="top right" if peak_lag > 0 else "top left")
+
+    fig.update_layout(
+        **_dark_layout(
+            height=300,
+            xaxis=dict(title="Lag (days) — positive = A leads B",
+                       gridcolor=_OB["border"], zeroline=False),
+            yaxis=dict(title="Correlation", gridcolor=_OB["border"],
+                       zeroline=False, range=[-1.05, 1.05]),
+            margin=dict(l=40, r=8, t=30, b=40),
+            showlegend=False,
+        )
+    )
+    st.plotly_chart(fig, use_container_width=True, config=_plot_cfg())
+
+    if abs(peak_corr) < 0.1:
+        interp, c_interp = "No meaningful correlation detected.", _OB["text_dim"]
+    elif peak_lag > 0:
+        interp = f"{metric_a} leads {metric_b} by ~{peak_lag}d  (r={peak_corr:.2f}) — A fires first."
+        c_interp = _OB["amber"]
+    elif peak_lag < 0:
+        interp = f"{metric_b} leads {metric_a} by ~{abs(peak_lag)}d  (r={peak_corr:.2f}) — B fires first."
+        c_interp = _OB["accent"]
+    else:
+        interp, c_interp = f"Metrics co-fire simultaneously (r={peak_corr:.2f}).", _OB["green"]
+
+    st.markdown(
+        f"<div style='font-family:\"Roboto Mono\",monospace;font-size:11px;"
+        f"color:{c_interp};padding:8px 0;'>{interp}</div>",
+        unsafe_allow_html=True,
+    )
+
+    st.markdown(_section("DATES WHEN BOTH METRICS WERE STRESSED"), unsafe_allow_html=True)
+    both_stressed = pivot[
+        (pivot[metric_a].isin(["AMBER", "RED"])) &
+        (pivot[metric_b].isin(["AMBER", "RED"]))
+    ].copy()
+
+    if both_stressed.empty:
+        st.caption("No dates with both metrics stressed.")
+    else:
+        st.caption(f"{len(both_stressed)} scan dates with both stressed")
+        rows_h = ""
+        for d, row in both_stressed.tail(50).sort_index(ascending=False).iterrows():
+            ca = _SIG_COLOR.get(row[metric_a], _OB["na"])
+            cb = _SIG_COLOR.get(row[metric_b], _OB["na"])
+            rows_h += (
+                f"<tr>"
+                f"<td style='padding:2px 8px;color:{_OB['text_dim']};'>{d}</td>"
+                f"<td style='padding:2px 8px;color:{ca};font-weight:bold;'>{row[metric_a]}</td>"
+                f"<td style='padding:2px 8px;color:{cb};font-weight:bold;'>{row[metric_b]}</td>"
+                f"</tr>"
+            )
+        bdr = _OB['border']
+        t_lbl = _OB['text_label']
+        st.markdown(
+            f"<div style='overflow-y:auto;max-height:300px;'>"
+            f"<table style='width:100%;border-collapse:collapse;"
+            f"font-family:\"Roboto Mono\",monospace;font-size:10px;'>"
+            f"<thead><tr style='color:{t_lbl};border-bottom:1px solid {bdr};'>"
+            f"<th style='text-align:left;padding:2px 8px;'>DATE</th>"
+            f"<th style='text-align:left;padding:2px 8px;'>{metric_a[:30]}</th>"
+            f"<th style='text-align:left;padding:2px 8px;'>{metric_b[:30]}</th>"
+            f"</tr></thead><tbody>{rows_h}</tbody></table></div>",
+            unsafe_allow_html=True,
+        )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 9.  DATA HEALTH
+# ─────────────────────────────────────────────────────────────────────────────
+def render_data_health() -> None:
+    """Source reliability dashboard — fetch success/fail rates + stale metrics."""
+    st.markdown(_section("DATA HEALTH — SOURCE RELIABILITY & STALENESS"), unsafe_allow_html=True)
+
+    if not os.path.exists(_DB_PATH):
+        st.info("Database not found.")
+        return
+
+    try:
+        con = sqlite3.connect(_DB_PATH, timeout=10)
+        rel = pd.read_sql_query(
+            "SELECT source, fetch_ok, fetch_fail, last_ok_at, last_fail_at "
+            "FROM source_reliability ORDER BY fetch_fail DESC",
+            con,
+        )
+        stale = pd.read_sql_query(
+            """
+            SELECT m.name AS metric, o.is_stale
+            FROM observations o
+            JOIN metrics m ON m.metric_id = o.metric_id
+            JOIN runs r ON r.run_id = o.run_id
+            WHERE r.run_date = (SELECT MAX(run_date) FROM runs)
+            """,
+            con,
+        )
+        errs = pd.read_sql_query(
+            "SELECT source, error_msg, created_at FROM fetch_errors "
+            "ORDER BY created_at DESC LIMIT 100",
+            con,
+        )
+        con.close()
+    except Exception as e:
+        st.warning(f"Could not load reliability data: {e}")
+        return
+
+    # ── Summary KPIs ──────────────────────────────────────────────────────────
+    if not rel.empty:
+        total_ok   = int(rel["fetch_ok"].sum())
+        total_fail = int(rel["fetch_fail"].sum())
+        total      = total_ok + total_fail
+        ok_pct     = round(total_ok / max(total, 1) * 100, 1)
+        n_stale    = int(stale["is_stale"].sum()) if not stale.empty else 0
+
+        kc = st.columns(4)
+        kpi_data = [
+            ("TOTAL FETCHES",  f"{total:,}",      _OB["text"]),
+            ("SUCCESS RATE",   f"{ok_pct}%",       _OB["green"] if ok_pct > 90 else _OB["amber"]),
+            ("FAILED FETCHES", f"{total_fail:,}",  _OB["red"] if total_fail > 50 else _OB["amber"]),
+            ("STALE METRICS",  str(n_stale),        _OB["amber"] if n_stale > 0 else _OB["green"]),
+        ]
+        bg_p = _OB['bg_panel']
+        bdr  = _OB['border']
+        t_dm = _OB['text_dim']
+        for col, (label, val, color) in zip(kc, kpi_data):
+            with col:
+                st.markdown(
+                    f"<div style='background:{bg_p};border:1px solid {bdr};"
+                    f"padding:10px;text-align:center;font-family:\"Roboto Mono\",monospace;'>"
+                    f"<div style='color:{t_dm};font-size:9px;letter-spacing:1px;'>{label}</div>"
+                    f"<div style='color:{color};font-size:20px;font-weight:bold;margin-top:4px;'>{val}</div>"
+                    f"</div>",
+                    unsafe_allow_html=True,
+                )
+
+        st.markdown("<div style='margin-top:12px;'></div>", unsafe_allow_html=True)
+
+        # ── Per-source reliability chart ──────────────────────────────────────
+        st.markdown(_section("PER-SOURCE FETCH RELIABILITY"), unsafe_allow_html=True)
+        rel["total"]  = rel["fetch_ok"] + rel["fetch_fail"]
+        rel["ok_pct"] = (rel["fetch_ok"] / rel["total"].clip(lower=1) * 100).round(1)
+        rel_s         = rel.sort_values("ok_pct")
+
+        bar_colors_ok = [
+            _OB["green"] if p >= 90 else (_OB["amber"] if p >= 70 else _OB["red"])
+            for p in rel_s["ok_pct"]
+        ]
+
+        fig = go.Figure()
+        fig.add_bar(name="OK",   x=rel_s["fetch_ok"].tolist(),   y=rel_s["source"].tolist(),
+                    orientation="h", marker_color=bar_colors_ok,
+                    hovertemplate="<b>%{y}</b><br>OK: %{x}<extra></extra>")
+        fig.add_bar(name="FAIL", x=rel_s["fetch_fail"].tolist(), y=rel_s["source"].tolist(),
+                    orientation="h", marker_color=_OB["red"],
+                    hovertemplate="<b>%{y}</b><br>FAIL: %{x}<extra></extra>")
+        fig.update_layout(
+            **_dark_layout(
+                barmode="stack",
+                height=max(300, len(rel_s) * 20 + 60),
+                xaxis=dict(title="Fetch count", gridcolor=_OB["border"], zeroline=False),
+                yaxis=dict(gridcolor=_OB["border"], zeroline=False,
+                           tickfont=dict(size=8)),
+                margin=dict(l=200, r=8, t=30, b=30),
+                legend=dict(orientation="h", y=1.05),
+                showlegend=True,
+            )
+        )
+        st.plotly_chart(fig, use_container_width=True, config=_plot_cfg())
+
+        # ── Worst offenders table ─────────────────────────────────────────────
+        st.markdown(_section("WORST OFFENDERS (HIGHEST FAIL COUNT)"), unsafe_allow_html=True)
+        worst = rel[rel["fetch_fail"] > 0].sort_values("fetch_fail", ascending=False).head(15)
+        if not worst.empty:
+            rows_html_w = ""
+            for _, r in worst.iterrows():
+                pct     = round(r["fetch_ok"] / max(r["total"], 1) * 100, 1)
+                pc      = _OB["red"] if pct < 70 else (_OB["amber"] if pct < 90 else _OB["green"])
+                last_ok = str(r["last_ok_at"])[:16] if pd.notna(r["last_ok_at"]) else "never"
+                rows_html_w += (
+                    f"<tr>"
+                    f"<td style='padding:3px 8px;color:{_OB['text']};'>{r['source']}</td>"
+                    f"<td style='padding:3px 8px;color:{_OB['red']};'>{int(r['fetch_fail'])}</td>"
+                    f"<td style='padding:3px 8px;color:{pc};'>{pct}%</td>"
+                    f"<td style='padding:3px 8px;color:{_OB['text_dim']};'>{last_ok}</td>"
+                    f"</tr>"
+                )
+            bdr2  = _OB['border']
+            t_lbl = _OB['text_label']
+            st.markdown(
+                f"<table style='width:100%;border-collapse:collapse;"
+                f"font-family:\"Roboto Mono\",monospace;font-size:10px;'>"
+                f"<thead><tr style='color:{t_lbl};border-bottom:1px solid {bdr2};'>"
+                f"<th style='text-align:left;padding:3px 8px;'>SOURCE</th>"
+                f"<th style='text-align:left;padding:3px 8px;'>FAILS</th>"
+                f"<th style='text-align:left;padding:3px 8px;'>OK%</th>"
+                f"<th style='text-align:left;padding:3px 8px;'>LAST OK</th>"
+                f"</tr></thead><tbody>{rows_html_w}</tbody></table>",
+                unsafe_allow_html=True,
+            )
+
+    # ── Recent errors log ─────────────────────────────────────────────────────
+    st.markdown(_section("RECENT FETCH ERRORS"), unsafe_allow_html=True)
+    if errs.empty:
+        st.caption("No errors on record.")
+    else:
+        st.caption(f"{len(errs)} most recent errors")
+        rows_h = ""
+        for _, r in errs.iterrows():
+            ts  = str(r["created_at"])[:16]
+            msg = str(r["error_msg"])[:120]
+            rows_h += (
+                f"<tr>"
+                f"<td style='padding:2px 8px;color:{_OB['text_dim']};white-space:nowrap;'>{ts}</td>"
+                f"<td style='padding:2px 8px;color:{_OB['amber']};'>{r['source']}</td>"
+                f"<td style='padding:2px 8px;color:{_OB['text']};'>{msg}</td>"
+                f"</tr>"
+            )
+        bdr3  = _OB['border']
+        t_lbl = _OB['text_label']
+        st.markdown(
+            f"<div style='overflow-y:auto;max-height:320px;'>"
+            f"<table style='width:100%;border-collapse:collapse;"
+            f"font-family:\"Roboto Mono\",monospace;font-size:10px;'>"
+            f"<thead><tr style='color:{t_lbl};border-bottom:1px solid {bdr3};'>"
+            f"<th style='text-align:left;padding:2px 8px;'>TIME</th>"
+            f"<th style='text-align:left;padding:2px 8px;'>SOURCE</th>"
+            f"<th style='text-align:left;padding:2px 8px;'>ERROR</th>"
+            f"</tr></thead><tbody>{rows_h}</tbody></table></div>",
+            unsafe_allow_html=True,
+        )
+
+    # ── Stale metrics in latest run ───────────────────────────────────────────
+    if not stale.empty and stale["is_stale"].sum() > 0:
+        st.markdown(_section("STALE METRICS IN LATEST RUN"), unsafe_allow_html=True)
+        stale_metrics = stale[stale["is_stale"] == 1]["metric"].tolist()
+        bg_r = _OB['bg_raised']
+        amb  = _OB['amber']
+        st.markdown(
+            " &nbsp; ".join(
+                f"<span style='background:{bg_r};color:{amb};"
+                f"font-family:\"Roboto Mono\",monospace;font-size:9px;"
+                f"padding:2px 6px;border-radius:3px;'>{m}</span>"
+                for m in stale_metrics
+            ),
+            unsafe_allow_html=True,
+        )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 10.  METRIC DRILL-DOWN
+# ─────────────────────────────────────────────────────────────────────────────
+def render_metric_drilldown(all_df: pd.DataFrame) -> None:
+    """Single-metric deep dive: signal history, value series, z-score, details log."""
+    st.markdown(_section("METRIC DRILL-DOWN — SINGLE METRIC DEEP DIVE"), unsafe_allow_html=True)
+
+    if all_df.empty:
+        st.info("No data available.")
+        return
+
+    all_metrics = sorted(all_df["Metric"].unique().tolist())
+    metric = st.selectbox("Select metric", all_metrics, key="_sv_dd_metric")
+
+    mdf = all_df[all_df["Metric"] == metric].sort_values("Date").copy()
+
+    if mdf.empty:
+        st.info("No data for this metric.")
+        return
+
+    dates      = [str(d) for d in mdf["Date"]]
+    signals    = mdf["Signal"].tolist()
+    values_num = mdf["value_num"].tolist() if "value_num" in mdf.columns else [None] * len(mdf)
+    details    = mdf["Details"].tolist() if "Details" in mdf.columns else [None] * len(mdf)
+
+    sig_nums = [_SIG_RANK.get(s, 0) for s in signals]
+
+    # ── Signal history bar chart ──────────────────────────────────────────────
+    st.markdown(_section(f"SIGNAL HISTORY — {metric}"), unsafe_allow_html=True)
+    bar_colors = [_SIG_COLOR.get(s, _OB["na"]) for s in signals]
+    fig_sig = go.Figure(go.Bar(
+        x=dates, y=sig_nums,
+        marker_color=bar_colors,
+        text=signals,
+        hovertemplate="<b>%{x}</b><br>Signal: %{text}<extra></extra>",
+    ))
+    fig_sig.update_layout(
+        **_dark_layout(
+            height=180,
+            yaxis=dict(tickvals=[0, 1, 2, 3],
+                       ticktext=["N/A", "GREEN", "AMBER", "RED"],
+                       gridcolor=_OB["border"], zeroline=False, range=[-0.2, 3.5]),
+            xaxis=dict(gridcolor=_OB["border"], zeroline=False),
+            margin=dict(l=60, r=8, t=20, b=30),
+            showlegend=False,
+        )
+    )
+    st.plotly_chart(fig_sig, use_container_width=True, config=_plot_cfg())
+
+    # ── Summary stats ────────────────────────────────────────────────────────
+    from collections import Counter
+    counts  = Counter(signals)
+    total_n = len(signals)
+    sc_cols = st.columns(4)
+    bg_p  = _OB['bg_panel']
+    bdr   = _OB['border']
+    t_dm  = _OB['text_dim']
+    for col, sig in zip(sc_cols, ["RED", "AMBER", "GREEN", "N/A"]):
+        n   = counts.get(sig, 0)
+        pct = round(n / max(total_n, 1) * 100, 1)
+        clr = _SIG_COLOR.get(sig, _OB["na"])
+        with col:
+            st.markdown(
+                f"<div style='text-align:center;font-family:\"Roboto Mono\",monospace;"
+                f"background:{bg_p};border:1px solid {bdr};padding:8px;'>"
+                f"<div style='color:{t_dm};font-size:9px;'>{sig}</div>"
+                f"<div style='color:{clr};font-size:16px;font-weight:bold;'>{n}</div>"
+                f"<div style='color:{t_dm};font-size:9px;'>{pct}%</div>"
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+
+    # Current streak
+    streak_sig = signals[-1] if signals else None
+    streak_n   = 0
+    for s in reversed(signals):
+        if s == streak_sig:
+            streak_n += 1
+        else:
+            break
+    if streak_sig and streak_sig not in ("GREEN", "N/A"):
+        streak_clr = _SIG_COLOR.get(streak_sig, _OB["na"])
+        st.markdown(
+            f"<div style='font-family:\"Roboto Mono\",monospace;font-size:11px;"
+            f"color:{streak_clr};margin-top:8px;'>"
+            f"Current streak: {streak_sig} for {streak_n} consecutive scan(s)</div>",
+            unsafe_allow_html=True,
+        )
+
+    # ── Numeric value time series ────────────────────────────────────────────
+    has_values = any(
+        v is not None and not (isinstance(v, float) and pd.isna(v))
+        for v in values_num
+    )
+    if has_values:
+        st.markdown(_section("VALUE TIME SERIES"), unsafe_allow_html=True)
+        v_dates = [d for d, v in zip(dates, values_num)
+                   if v is not None and not (isinstance(v, float) and pd.isna(v))]
+        v_vals  = [v for v in values_num
+                   if v is not None and not (isinstance(v, float) and pd.isna(v))]
+
+        fig_val = go.Figure(go.Scatter(
+            x=v_dates, y=v_vals,
+            mode="lines+markers",
+            line=dict(color=_OB["accent"], width=1.5),
+            marker=dict(size=4, color=_OB["accent"]),
+            hovertemplate="%{x}: %{y:.4g}<extra></extra>",
+        ))
+        sig_map = dict(zip(dates, signals))
+        for d in v_dates:
+            s = sig_map.get(d, "N/A")
+            if s in ("RED", "AMBER"):
+                fig_val.add_vline(x=d, line_color=_SIG_COLOR.get(s, _OB["na"]),
+                                  line_width=1, opacity=0.15)
+
+        fig_val.update_layout(
+            **_dark_layout(
+                height=220,
+                yaxis=dict(gridcolor=_OB["border"], zeroline=False),
+                xaxis=dict(gridcolor=_OB["border"], zeroline=False),
+                margin=dict(l=50, r=8, t=20, b=30),
+                showlegend=False,
+            )
+        )
+        st.plotly_chart(fig_val, use_container_width=True, config=_plot_cfg())
+
+    # ── Details log ─────────────────────────────────────────────────────────
+    st.markdown(_section("RAW DETAILS LOG (NEWEST FIRST)"), unsafe_allow_html=True)
+    rows_h = ""
+    for d, s, det in zip(reversed(dates), reversed(signals), reversed(details)):
+        sc    = _SIG_COLOR.get(s, _OB["na"])
+        det_s = str(det)[:160] if det else "—"
+        rows_h += (
+            f"<tr>"
+            f"<td style='padding:2px 8px;color:{_OB['text_dim']};white-space:nowrap;'>{d}</td>"
+            f"<td style='padding:2px 8px;color:{sc};font-weight:bold;'>{s}</td>"
+            f"<td style='padding:2px 8px;color:{_OB['text']};'>{det_s}</td>"
+            f"</tr>"
+        )
+    bdr2  = _OB['border']
+    t_lbl = _OB['text_label']
+    st.markdown(
+        f"<div style='overflow-y:auto;max-height:400px;'>"
+        f"<table style='width:100%;border-collapse:collapse;"
+        f"font-family:\"Roboto Mono\",monospace;font-size:10px;'>"
+        f"<thead><tr style='color:{t_lbl};border-bottom:1px solid {bdr2};'>"
+        f"<th style='text-align:left;padding:2px 8px;'>DATE</th>"
+        f"<th style='text-align:left;padding:2px 8px;'>SIGNAL</th>"
+        f"<th style='text-align:left;padding:2px 8px;'>DETAILS</th>"
+        f"</tr></thead><tbody>{rows_h}</tbody></table></div>",
+        unsafe_allow_html=True,
+    )

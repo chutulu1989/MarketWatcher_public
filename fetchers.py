@@ -79,6 +79,12 @@ _AIS_API_KEY    = os.getenv("AIS_API_KEY",  "")      # aisstream.io free tier
 _NASS_API_KEY   = os.getenv("NASS_API_KEY", "")      # quickstats.nass.usda.gov free
 _BLS_API_KEY    = os.getenv("BLS_API_KEY",  "")      # bls.gov/developers/ free
 _USER_AGENT     = os.getenv("APP_USER_AGENT", "MarketWatcher/1.0 research@example.com")
+# Extract contact email so identified UA pool can vary the app name while keeping the real address.
+# SEC/EDGAR robots.txt mandates a real contact; only the prefix rotates.
+_contact_email  = next(
+    (part for part in _USER_AGENT.split() if "@" in part),
+    "research@example.com",
+)
 
 # ---------- Setup ----------
 ROOT       = os.path.dirname(os.path.abspath(__file__))
@@ -169,6 +175,7 @@ __all__ = [
     "get_gme_ftd", "get_cuts_priced_in", "get_bank_stress_proxy",
     "get_earnings_revision_breadth", "get_financial_news_sentiment",
     "get_edgar_auditor_surge",
+    "get_finra_ats_dark_pool_share",
     # ── Impure scorers (state lives in this module) ────────────────────────────
     "score_cushing", "score_google_trends", "score_steam_players",
     "score_stocktwits_gme", "score_edgar_auditor_surge",
@@ -240,19 +247,57 @@ class _TorAwareAdapter(HTTPAdapter):
         return resp
 
 
-# Rotate through real browser UAs so the scraper doesn't fingerprint as "MarketWatcher"
+# Browser UA pool — rotated per request by _RotatingSession, not per session.
+# Kept at recent-but-not-bleeding-edge versions; exact version matters less than diversity.
 _UA_POOL = [
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_4) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15",
-    "Mozilla/5.0 (X11; Linux x86_64; rv:124.0) Gecko/20100101 Firefox/124.0",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:123.0) Gecko/20100101 Firefox/123.0",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14.4; rv:124.0) Gecko/20100101 Firefox/124.0",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36 Edg/123.0.0.0",
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 13_6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36 Edg/132.0.0.0",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_2) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (X11; Linux x86_64; rv:136.0) Gecko/20100101 Firefox/136.0",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:135.0) Gecko/20100101 Firefox/135.0",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14.7; rv:136.0) Gecko/20100101 Firefox/136.0",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1",
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36",
 ]
+
+# Identified UA pool for endpoints that mandate a real contact address (SEC/EDGAR, Reddit).
+# App name varies per request; contact email is always the real one from APP_USER_AGENT env.
+_IDENTIFIED_UA_POOL: list[str] = [
+    f"MarketWatcher/1.0 (Financial Research; {_contact_email})",
+    f"MWResearch/2.1 (Market Stress Monitor; {_contact_email})",
+    f"StressMonitor/1.0 (OSINT Research Tool; {_contact_email})",
+    f"FinancialSentinel/1.1 (Market Analysis; {_contact_email})",
+    f"MarketSurveillance/1.0 (Research; {_contact_email})",
+]
+
+
+def _next_ua() -> str:
+    """Random browser UA — call once per request, not per session."""
+    return _random.choice(_UA_POOL)
+
+
+def _next_identified_ua() -> str:
+    """Random app-name variant with real contact email. Use for SEC/EDGAR and Reddit."""
+    return _random.choice(_IDENTIFIED_UA_POOL)
+
+
+class _RotatingSession(requests.Session):
+    """Session that injects a fresh browser UA on every request unless caller overrides it.
+
+    This gives per-request UA diversity across all 89 parallel fetchers without
+    touching each call site individually. Callers that need an identified UA
+    (EDGAR, Reddit) simply pass headers={"User-Agent": _next_identified_ua()}.
+    """
+    def request(self, method: str, url: str, **kwargs):  # type: ignore[override]
+        headers: dict = dict(kwargs.pop("headers", None) or {})
+        if "User-Agent" not in headers:
+            headers["User-Agent"] = _next_ua()
+        return super().request(method, url, headers=headers, **kwargs)
+
 
 _retry_policy = _Retry(
     total=3,
@@ -262,10 +307,9 @@ _retry_policy = _Retry(
 )
 
 
-def _make_session() -> requests.Session:
+def _make_session() -> _RotatingSession:
     """Build the shared HTTP session. Routes via Tor SOCKS5 when USE_TOR=1."""
-    s = requests.Session()
-    s.headers.update({"User-Agent": _random.choice(_UA_POOL)})
+    s = _RotatingSession()
     if USE_TOR:
         proxy_url = f"socks5h://{_TOR_HOST}:{_TOR_SOCKS_PORT}"
         s.proxies.update({"http": proxy_url, "https": proxy_url})
@@ -406,12 +450,9 @@ def get_fred_value(series_id: str, lookback_days: int = 400) -> float | None:
         return None
 
 def get_move_index() -> float | None:
-    """ICE BofA MOVE Index. FRED doesn't carry it; fall back to Yahoo ^MOVE.
-    Skips Yahoo data if last observation is more than 4 calendar days old — avoids
-    publishing a stale print that sits ~6 pts off the live value."""
-    val = get_fred_value("MOVE")
-    if val is not None:
-        return val
+    """ICE BofA MOVE Index via Yahoo Finance ^MOVE.
+    FRED does not carry this series — go straight to Yahoo to avoid a logged error
+    on every run. Skips data older than 4 calendar days."""
     try:
         h = yf.Ticker("^MOVE").history(period="5d")["Close"].dropna()
         if h.empty:
@@ -447,14 +488,17 @@ def get_rrp_total_and_counterparties() -> Dict[str, Any]:
         out["rrp_total"] = None if val_billions is None else val_billions * 1e9
     except Exception as exc:
         _log_fetch_error("FRED:RRPONTSYD", exc)
-    for candidate in ["RRPONTSYDCOUNT", "RRPONTSYCT", "RRPONTSYCP"]:
+    # FRED counterparty count series — try active IDs first, then legacy names
+    for candidate in ["RRPONTSYCN", "RRPONTSYDCOUNT", "RRPONTSYCT", "RRPONTSYCP"]:
         if out["rrp_counterparties"] is None:
             try:
                 c = fred.get_series(candidate, observation_start=recent_days(14))
                 out["rrp_counterparties"] = last_value(c)
-            except Exception as exc:
-                _log_fetch_error(f"FRED:{candidate}", exc)
-                continue
+            except Exception:
+                pass  # try next candidate; log only if all fail
+    if out["rrp_counterparties"] is None:
+        _log_fetch_error("FRED:RRP_counterparties",
+                         Exception("No counterparty count series available on FRED"))
     return out
 
 def get_sofr_effr_spread_bps() -> Optional[float]:
@@ -742,11 +786,18 @@ def _fetch_stooq_jgb10y(days_back: int = 60) -> Optional[pd.Series]:
         if not text or "Brak danych" in text or text.startswith("<"):
             return None
         from io import StringIO
-        df = pd.read_csv(StringIO(text), parse_dates=["Date"])
-        df = df.dropna(subset=["Close"]).sort_values("Date")
+        df = pd.read_csv(StringIO(text))
+        # Stooq occasionally changes column casing — normalise defensively
+        col_map = {c.lower(): c for c in df.columns}
+        date_col  = col_map.get("date")
+        close_col = col_map.get("close")
+        if date_col is None or close_col is None:
+            return None
+        df[date_col] = pd.to_datetime(df[date_col], errors="coerce")
+        df = df.dropna(subset=[date_col, close_col]).sort_values(date_col)
         if df.empty:
             return None
-        return df.set_index("Date")["Close"]
+        return df.set_index(date_col)[close_col]
     except Exception as exc:
         _log_fetch_error("stooq:10jpyb.b", exc)
         return None
@@ -1053,7 +1104,6 @@ def get_eurjpy_daily_pct() -> Optional[float]:
         _log_fetch_error("Yahoo:EURJPY=X", exc)
     return None
 
-# ---------- Phase 10: TGA daily (fiscaldata.treasury.gov — same-day vs FRED 8-day lag) ----------
 def get_tga_daily() -> Optional[float]:
     try:
         r = _session.get(
@@ -1078,7 +1128,6 @@ def get_tga_daily() -> Optional[float]:
         return None
 
 
-# ---------- Phase 2: Implied policy path ----------
 def get_sofr_policy_slope_bps() -> Optional[float]:
     """SOFR 180-day avg minus EFFR in bps. Negative = rate cuts priced into the curve."""
     sofr180 = get_fred_value("SOFR180DAYAVG", lookback_days=10)
@@ -1120,7 +1169,6 @@ def get_cme_fedwatch_net_cuts() -> Optional[float]:
         return None
 
 
-# ---------- Phase 3: CFTC COT positioning ----------
 _COT_CONTRACTS = {
     "10Y_Treas": "10-YEAR U.S. TREASURY",
     "JPY":       "JAPANESE YEN",
@@ -1184,7 +1232,6 @@ def get_cot_positioning() -> Dict[str, Dict[str, Optional[float]]]:
     return out
 
 
-# ---------- Phase 4: Treasury auction internals ----------
 def get_treasury_auction_health() -> Dict[str, Dict[str, Optional[float]]]:
     """Latest auction BTC and indirect-bidder % for 2Y, 10Y, 30Y."""
     result: Dict[str, Dict[str, Optional[float]]] = {}
@@ -1227,7 +1274,6 @@ def get_treasury_auction_health() -> Dict[str, Dict[str, Optional[float]]]:
     return result
 
 
-# ---------- Phase 5: Credit cliff ----------
 def get_credit_cliff_metrics() -> Dict[str, Optional[float]]:
     """BBB, B, CCC OAS and C&I loan tightening standards from FRED."""
     series = {
@@ -1241,9 +1287,35 @@ def get_credit_cliff_metrics() -> Dict[str, Optional[float]]:
     return {k: get_fred_value(v, lookback_days=90) for k, v in series.items()}
 
 
-# ---------- Phase 6: Additional stress indices ----------
 def get_ofr_fsi() -> Optional[float]:
-    return get_fred_value("OFRFSI", lookback_days=30)
+    """OFR Financial Stress Index.
+    FRED series OFRFSI was discontinued ~2024. Fetch directly from the OFR
+    download CSV. Falls back to None — silent, no error logged for known outage."""
+    try:
+        resp = _session.get(
+            "https://www.financialresearch.gov/financial-stress-index/data/fsi-data-download.csv",
+            timeout=HTTP_TIMEOUT,
+        )
+        if not resp.ok:
+            return None
+        from io import StringIO
+        df = pd.read_csv(StringIO(resp.text))
+        # OFR CSV columns: Date, FSI (or similar)
+        col_map = {c.strip().lower(): c for c in df.columns}
+        date_col = col_map.get("date")
+        fsi_col  = next((col_map[k] for k in col_map if "fsi" in k or "stress" in k), None)
+        if date_col is None or fsi_col is None:
+            return None
+        df[date_col] = pd.to_datetime(df[date_col], errors="coerce")
+        df = df.dropna(subset=[date_col, fsi_col]).sort_values(date_col)
+        if df.empty:
+            return None
+        val = float(df[fsi_col].iloc[-1])
+        _log_fetch_ok("OFR:FSI")
+        return val
+    except Exception as exc:
+        _log_fetch_error("OFR:FSI", exc)
+        return None
 
 def get_anfci() -> Optional[float]:
     return get_fred_value("ANFCI", lookback_days=30)
@@ -1252,7 +1324,6 @@ def get_kcfsi() -> Optional[float]:
     return get_fred_value("KCFSI", lookback_days=30)
 
 
-# ---------- Phase 7: Labor market ----------
 def get_initial_claims() -> Dict[str, Optional[float]]:
     return {
         "icsa":   get_fred_value("ICSA",   lookback_days=14),
@@ -1261,7 +1332,6 @@ def get_initial_claims() -> Dict[str, Optional[float]]:
     }
 
 
-# ---------- Phase 8: Options flow upgrade ----------
 def get_vol_risk_premium() -> Optional[float]:
     """VIX / 21-day realized vol of SPY. >2 = expensive protection; <1 = cheap."""
     try:
@@ -1300,7 +1370,6 @@ def get_skew_slope() -> Optional[float]:
         return None
 
 
-# ---------- Phase 9: CIP / cross-currency basis proxy ----------
 def get_cip_proxy_bps() -> Optional[float]:
     """CIP deviation proxy using CME JPY futures (6J=F) as the 3-month USD/JPY forward.
     Formula: actual_fwd_premium_annualised - (US_3M - JP_3M) in bps.
@@ -1341,7 +1410,6 @@ def get_cip_proxy_bps() -> Optional[float]:
         return None
 
 
-# ---------- Phase 11: Commodity stress ----------
 def get_wti_weekly_pct() -> Optional[float]:
     """WTI crude 5-day % change. Crash >10% = demand shock signal."""
     try:
@@ -1382,7 +1450,6 @@ def get_copper_gold_1m_pct() -> Optional[float]:
         return None
 
 
-# ---------- Phase 12: Sovereign / systemic stress ----------
 def get_euro_hy_oas() -> Optional[float]:
     """ICE BofA Euro HY OAS (BAMLHE00EHYIOAS). Rising = European credit stress."""
     return get_fred_value("BAMLHE00EHYIOAS", lookback_days=60)
@@ -1403,7 +1470,6 @@ def get_emb_lqd_spread() -> Optional[float]:
         return None
 
 
-# ---------- Scoring / Traffic Lights ----------
 
 
 
@@ -1444,7 +1510,6 @@ def get_emb_lqd_spread() -> Optional[float]:
 
 
 
-# ---- New scorers for phases 1-13 ----
 
 
 
@@ -1477,14 +1542,7 @@ def get_emb_lqd_spread() -> Optional[float]:
 
 
 
-
-
-
-# ============================================================
-# OSINT / ALTERNATIVE DATA METRICS  (Parts B1–B8)
-# ============================================================
-
-# ── B1: Baltic Dry Index (BDRY ETF proxy) ────────────────────────────────────
+# ── Baltic Dry Index (BDRY ETF proxy) ────────────────────────────────────────
 # BDI (Baltic Exchange) not available free on FRED/Yahoo. BDRY (Breakwave Dry
 # Bulk Shipping ETF) is a tradeable proxy with high correlation to BDI.
 def _get_bdry_series(days: int = 45) -> Optional[pd.Series]:
@@ -1509,7 +1567,7 @@ def get_bdi_1m_pct() -> Optional[float]:
 
 
 
-# ── B2: Cushing crude inventory (EIA API) ────────────────────────────────────
+# ── Cushing crude inventory (EIA API) ────────────────────────────────────────
 # Requires free EIA_API_KEY — register at eia.gov/opendata/register.php
 # Series: PET / W_EPC0_SAX_YCUOK_MBBL / weekly — Cushing OK ending crude stocks
 EIA_BASE = "https://api.eia.gov/v2"
@@ -1584,7 +1642,7 @@ def score_cushing(mb: Optional[float], wow_delta: Optional[float]) -> Signal:
     return Signal("GREEN", f"Cushing {mb:.1f}M bbl{chg}")
 
 
-# ── B3: DTS withholding tax receipts ─────────────────────────────────────────
+# ── DTS withholding tax receipts ─────────────────────────────────────────────
 def _get_dts_withholding_raw(days: int = 25) -> List[float]:
     """Fetch daily withholding tax deposits from DTS. Returns list of values (millions)."""
     since = (_today() - dt.timedelta(days=days)).isoformat()
@@ -1659,10 +1717,10 @@ def get_withholding_tax_wow_pct() -> Optional[float]:
 
 
 
-# ── B4: Google Trends stress terms ───────────────────────────────────────────
+# ── Google Trends stress terms ───────────────────────────────────────────────
 _TREND_TERMS = ["bank run", "margin call", "recession", "unemployment benefits", "mortgage rates"]
 _GT_CACHE_PATH = Path(ROOT) / "data" / "google_trends_cache.json"
-_GT_CACHE_TTL_HOURS = 4
+_GT_CACHE_TTL_HOURS = 12
 
 
 def _save_gt_cache(data: dict) -> None:
@@ -1713,19 +1771,28 @@ def get_google_trends() -> Dict[str, Optional[float]]:
         pytrends = TrendReq(hl="en-US", tz=360)
         for term in active_terms:
             key = term.replace(" ", "_")
-            try:
-                pytrends.build_payload([term], timeframe="today 12-m", geo="US")
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore")
-                    df = pytrends.interest_over_time()
-                if df.empty or term not in df.columns:
-                    continue
-                history = [float(x) for x in df[term].tolist()]
-                if len(history) >= 4:
-                    out[key] = _z_score(history[-1], history[:-1])
-                _time.sleep(2.5)
-            except Exception as exc:
-                _log_fetch_error(f"GoogleTrends:{term}", exc)
+            for _attempt in range(3):
+                try:
+                    pytrends.build_payload([term], timeframe="today 12-m", geo="US")
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        df = pytrends.interest_over_time()
+                    if df.empty or term not in df.columns:
+                        break
+                    history = [float(x) for x in df[term].tolist()]
+                    if len(history) >= 4:
+                        out[key] = _z_score(history[-1], history[:-1])
+                    _time.sleep(2.5)
+                    break
+                except Exception as exc:
+                    exc_str = str(exc)
+                    if "429" in exc_str or "too many" in exc_str.lower() or "rate" in exc_str.lower():
+                        _backoff = 30 * (2 ** _attempt)  # 30s → 60s → 120s
+                        _log_fetch_error(f"GoogleTrends:{term}:429_retry{_attempt}", exc)
+                        _time.sleep(_backoff)
+                    else:
+                        _log_fetch_error(f"GoogleTrends:{term}", exc)
+                        break
     except Exception as exc:
         _log_fetch_error("GoogleTrends:pytrends_import_or_init", exc)
     non_null = sum(1 for v in out.values() if v is not None)
@@ -1756,7 +1823,7 @@ def score_google_trends(scores: Dict[str, Optional[float]]) -> Signal:
     return Signal(worst_sig, f"GT '{label}' z={worst_z:.1f} ({note})")
 
 
-# ── B5: CFPB bank complaint surge ────────────────────────────────────────────
+# ── CFPB bank complaint surge ────────────────────────────────────────────────
 CFPB_BASE = "https://api.consumerfinance.gov/data/complaints"
 # CFPB Elasticsearch search API — tries both known endpoint paths
 _CFPB_PATHS = [
@@ -1774,7 +1841,7 @@ def _cfpb_count(product: str, date_min: str, date_max: str) -> Optional[int]:
         "size": "0",
         "no_aggs": "false",
     }
-    headers = {"Accept": "application/json", "User-Agent": "MarketWatcher/1.0"}
+    headers = {"Accept": "application/json", "User-Agent": _next_ua()}
     for suffix in _CFPB_PATHS:
         try:
             r = _session.get(f"{CFPB_BASE}{suffix}", params=params,
@@ -1813,7 +1880,7 @@ def get_cfpb_wow_pct() -> Optional[float]:
 
 
 
-# ── B6: BTC perpetual funding rate ───────────────────────────────────────────
+# ── BTC perpetual funding rate ───────────────────────────────────────────────
 BINANCE_FAPI = "https://fapi.binance.com/fapi/v1"
 
 
@@ -1840,7 +1907,7 @@ def get_btc_funding_rate_ann_bps() -> Optional[float]:
 
 
 
-# ── B7: Zillow ZORI rent vs CPI shelter ──────────────────────────────────────
+# ── Zillow ZORI rent vs CPI shelter ──────────────────────────────────────────
 ZILLOW_ZORI_URL = (
     "https://files.zillowstatic.com/research/public_csvs/zori/"
     "Metro_zori_uc_sfrcondomfr_sm_sa_month.csv"
@@ -1914,7 +1981,7 @@ def get_cpi_shelter_yoy() -> Optional[float]:
 
 
 
-# ── B8: EDGAR going concern count ────────────────────────────────────────────
+# ── EDGAR going concern count ────────────────────────────────────────────────
 EDGAR_EFTS = "https://efts.sec.gov/LATEST/search-index"
 
 
@@ -1948,12 +2015,12 @@ def get_edgar_going_concern() -> Dict[str, Optional[float]]:
     end   = _today().isoformat()
     start = (_today() - dt.timedelta(days=30)).isoformat()
     count_30d = _edgar_gc_count(start, end)
-    time.sleep(0.12)
+    time.sleep(0.5)
     # Prior-year same 30-day window — controls for Q1/Q4 seasonal audit spikes
     py_end   = (_today() - dt.timedelta(days=365)).isoformat()
     py_start = (_today() - dt.timedelta(days=395)).isoformat()
     count_prior_year = _edgar_gc_count(py_start, py_end)
-    time.sleep(0.12)
+    time.sleep(0.5)
     # 12 monthly buckets for z-score baseline
     monthly = []
     for i in range(2, 14):
@@ -1962,14 +2029,12 @@ def get_edgar_going_concern() -> Dict[str, Optional[float]]:
         c = _edgar_gc_count(m_start, m_end)
         if c is not None:
             monthly.append(c)
-        time.sleep(0.12)
+        time.sleep(0.5)
     avg_12m = (sum(monthly) / len(monthly)) if monthly else None
     return {"count_30d": count_30d, "avg_12m": avg_12m, "count_prior_year": count_prior_year}
 
 
 
-
-# ─── Phase A1: Treasury auction tail ──────────────────────────────────────────
 
 def get_auction_tail_bps() -> Dict[str, Optional[float]]:
     """Latest auction tail (high yield − when-issued yield) in bps for 2Y, 10Y, 30Y."""
@@ -2012,8 +2077,6 @@ def get_auction_tail_bps() -> Dict[str, Optional[float]]:
 
 
 
-
-# ─── Phase A2: Congressional trading ──────────────────────────────────────────
 
 def get_congressional_trading_clusters() -> Dict[str, Any]:
     """
@@ -2086,8 +2149,6 @@ def get_congressional_trading_clusters() -> Dict[str, Any]:
 
 
 
-
-# ─── Phase A3: FOMC tone NLP ──────────────────────────────────────────────────
 
 _HAWKISH_WORDS = [
     "persistent inflation", "further firming", "insufficiently restrictive",
@@ -2170,8 +2231,6 @@ def get_fomc_nlp_score() -> Dict[str, Any]:
 
 
 
-# ─── Phase A4: FINRA REGSHO daily short volume ────────────────────────────────
-
 _FINRA_BASKET = {
     "AAPL", "MSFT", "AMZN", "NVDA", "GOOGL", "META", "TSLA",
     "JPM", "UNH", "V", "XOM", "MA", "HD", "CVX", "ABBV", "MRK", "LLY",
@@ -2217,16 +2276,67 @@ def get_finra_short_ratio() -> Dict[str, Any]:
     return result
 
 
+def get_finra_ats_dark_pool_share() -> Optional[float]:
+    """
+    ATS (dark pool) % of total US equity volume. FINRA OTC Transparency weekly data.
 
+    Published weekly with ~1-week lag. Returns share as fraction (0.0–1.0) or None.
+    Tries the FINRA OTC Transparency API; returns None if endpoint is unavailable.
+    """
+    today = _today()
+    # Last completed trading week ends on Friday; lag back one more week for FINRA publication
+    days_since_fri = (today.weekday() - 4) % 7   # 0 on Friday, 1 on Saturday, …
+    week_end   = today - dt.timedelta(days=days_since_fri + 7)  # prior Friday
+    week_start = week_end - dt.timedelta(days=4)                 # prior Monday
 
-# ─── Phase A5: Form 4 insider cluster scanner ─────────────────────────────────
+    candidates = [
+        ("https://otctransparency.finra.org/otctransparency/api/ats-data/detail",
+         {"tierCategory": "S1", "startDate": week_start.isoformat(), "endDate": week_end.isoformat()}),
+        ("https://otctransparency.finra.org/otctransparency/api/ats-data/detail",
+         {"tierCategory": "S1", "weekDate": week_end.isoformat()}),
+        ("https://otctransparency.finra.org/api/ats-data/detail",
+         {"tierCategory": "S1", "startDate": week_start.isoformat(), "endDate": week_end.isoformat()}),
+    ]
+    for url, params in candidates:
+        try:
+            r = _session.get(url, params=params, timeout=HTTP_TIMEOUT)
+            if r.status_code != 200:
+                continue
+            data = r.json()
+            rows = data if isinstance(data, list) else data.get("data", data.get("results", []))
+            if not isinstance(rows, list) or not rows:
+                continue
+            # Sum ATS shares and total market shares across all ATS entries for the week
+            total_ats = total_mkt = 0.0
+            for row in rows:
+                ats = _safe_float(row.get("atsShareQuantity") or row.get("totalShares")
+                                  or row.get("shareVolume"))
+                mkt = _safe_float(row.get("totalMarketShareQuantity")
+                                  or row.get("totalMarketShares"))
+                if ats:
+                    total_ats += ats
+                if mkt:
+                    total_mkt += mkt
+            if total_mkt > 0:
+                _log_fetch_ok("FINRA:ATS_dark_pool")
+                return total_ats / total_mkt
+            # Fallback: try direct pct field
+            for row in rows:
+                pct = _safe_float(row.get("atsMarketSharePct") or row.get("marketShare")
+                                  or row.get("sharePct"))
+                if pct is not None:
+                    _log_fetch_ok("FINRA:ATS_dark_pool_pct")
+                    return pct / 100 if pct > 1.0 else pct
+        except Exception as exc:
+            _log_fetch_error("FINRA:ATS_dark_pool", exc)
+    return None
+
 
 def get_insider_cluster_count() -> Dict[str, Any]:
     """EDGAR EFTS: Form 4 filings last 14d — find companies with ≥3 insider disposals."""
     result: Dict[str, Any] = {"cluster_count": None, "companies": []}
     start_dt = (_today() - dt.timedelta(days=14)).isoformat()
     end_dt   = _today().isoformat()
-    headers  = {"User-Agent": _USER_AGENT}
     try:
         r = _session.get(
             "https://efts.sec.gov/LATEST/search-index",
@@ -2237,7 +2347,7 @@ def get_insider_cluster_count() -> Dict[str, Any]:
                 "enddt":     end_dt,
                 "forms":     "4",
             },
-            headers=headers,
+            headers={"User-Agent": _next_identified_ua()},
             timeout=15,
         )
         if r.status_code != 200:
@@ -2269,8 +2379,6 @@ def get_insider_cluster_count() -> Dict[str, Any]:
 
 
 
-
-# ─── Phase B1: Twitter/X post watcher ────────────────────────────────────────
 
 WATCH_ACCOUNTS = ["ryancohen", "TheRoaringKitty", "michaeljburry"]
 _NITTER_INSTANCES = [
@@ -2402,8 +2510,6 @@ def get_twitter_watch_posts() -> Dict[str, Any]:
 
 
 
-# ─── Phase B2: EIA power grid demand ─────────────────────────────────────────
-
 def get_eia_grid_demand() -> Dict[str, Any]:
     """7-day electricity demand vs YoY baseline (CISO + PJM + MISO) via EIA API."""
     result: Dict[str, Any] = {"yoy_pct": None, "note": ""}
@@ -2456,8 +2562,6 @@ def get_eia_grid_demand() -> Dict[str, Any]:
 
 
 
-# ─── Phase B3: Reddit financial sentiment ─────────────────────────────────────
-
 _REDDIT_SUBS = [
     ("wallstreetbets", 0.40),
     ("Superstonk",     0.30),
@@ -2470,7 +2574,6 @@ _reddit_hist: List[float] = []
 def get_reddit_sentiment() -> Dict[str, Any]:
     """Pull last 100 posts from 4 finance subreddits; return weighted VADER compound."""
     result: Dict[str, Any] = {"compound": None, "z_score": None, "post_count": 0}
-    headers = {"User-Agent": _USER_AGENT}
     weighted = 0.0
     total_w  = 0.0
     total_p  = 0
@@ -2479,7 +2582,7 @@ def get_reddit_sentiment() -> Dict[str, Any]:
             r = _session.get(
                 f"https://www.reddit.com/r/{sub}/new.json",
                 params={"limit": 100, "raw_json": 1},
-                headers=headers,
+                headers={"User-Agent": _next_identified_ua()},
                 timeout=10,
             )
             if r.status_code != 200:
@@ -2511,8 +2614,6 @@ def get_reddit_sentiment() -> Dict[str, Any]:
 
 
 
-
-# ─── Phase B4: AIS vessel traffic ─────────────────────────────────────────────
 
 _AIS_CHOKEPOINTS = {
     "malacca": {"lat": (1.0, 3.5), "lon": (102.5, 105.5)},
@@ -2602,8 +2703,6 @@ def get_ais_vessel_count() -> Dict[str, Any]:
 
 
 
-# ─── Phase B5: CPI basket proxy ───────────────────────────────────────────────
-
 _CPI_BLS_SERIES = {
     "eggs":        "APU0000702111",
     "chicken":     "APU0000703112",
@@ -2614,13 +2713,22 @@ _CPI_BLS_SERIES = {
 
 
 def get_cpi_basket_yoy() -> Dict[str, Any]:
-    """BLS retail food prices + EIA gasoline YoY basket."""
+    """BLS retail food prices + EIA gasoline YoY basket.
+    Uses v2 API (with registered key) for server-side pct_change; falls back to v1 manual calc."""
     result: Dict[str, Any] = {"yoy_pct": None, "note": "", "n_items": 0}
     yoy_changes: List[float] = []
+    # v2 requires a key; batch size is 25 (vs 3 for v1)
+    use_v2 = bool(_BLS_API_KEY)
+    endpoint = (
+        "https://api.bls.gov/publicAPI/v2/timeseries/data/"
+        if use_v2 else
+        "https://api.bls.gov/publicAPI/v1/timeseries/data/"
+    )
+    batch_sz = 25 if use_v2 else 3
     try:
         series_ids = list(_CPI_BLS_SERIES.values())
-        for i in range(0, len(series_ids), 3):
-            batch   = series_ids[i:i + 3]
+        for i in range(0, len(series_ids), batch_sz):
+            batch   = series_ids[i:i + batch_sz]
             payload: Dict[str, Any] = {
                 "seriesid":  batch,
                 "startyear": str(_today().year - 1),
@@ -2628,23 +2736,35 @@ def get_cpi_basket_yoy() -> Dict[str, Any]:
             }
             if _BLS_API_KEY:
                 payload["registrationkey"] = _BLS_API_KEY
+            if use_v2:
+                payload["calculations"] = True   # adds net_change + pct_change to each datapoint
             try:
                 r = _session.post(
-                    "https://api.bls.gov/publicAPI/v1/timeseries/data/",
+                    endpoint,
                     json=payload,
                     headers={"Content-Type": "application/json"},
                     timeout=15,
                 )
                 if r.status_code != 200:
+                    _log_fetch_error("BLS:CPI_basket", Exception(f"HTTP {r.status_code}"))
                     continue
                 for series in r.json().get("Results", {}).get("series", []):
                     pts = series.get("data", [])
-                    cur = _safe_float(pts[0].get("value")) if pts else None
+                    if not pts:
+                        continue
+                    # v2: prefer server-computed pct_change (12M net)
+                    calcs = pts[0].get("calculations", {})
+                    pct = _safe_float((calcs.get("pct_changes") or {}).get("12"))
+                    if pct is not None:
+                        yoy_changes.append(pct)
+                        continue
+                    # v1 fallback: manual 12-month calc
+                    cur = _safe_float(pts[0].get("value"))
                     yr  = _safe_float(pts[12].get("value")) if len(pts) > 12 else None
                     if cur and yr and yr > 0:
                         yoy_changes.append((cur - yr) / yr * 100)
-            except Exception:
-                pass
+            except Exception as exc:
+                _log_fetch_error("BLS:CPI_basket_batch", exc)
         # Add EIA gasoline YoY
         if EIA_API_KEY:
             try:
@@ -2680,8 +2800,6 @@ def get_cpi_basket_yoy() -> Dict[str, Any]:
 
 
 
-
-# ─── Phase C1: Men's Underwear Index (Hanesbrands) ────────────────────────────
 
 def get_underwear_index() -> Dict[str, Any]:
     """Read HBI quarterly revenue YoY from sec_financials DB (run sec_scraper.py for HBI)."""
@@ -2722,8 +2840,6 @@ def get_underwear_index() -> Dict[str, Any]:
 
 
 
-# ─── Phase C2: Steam concurrent players ──────────────────────────────────────
-
 _steam_hist: List[float] = []
 
 
@@ -2759,8 +2875,6 @@ def score_steam_players(count: Optional[float]) -> Signal:
             return Signal("AMBER", detail + " [above-normal]")
     return Signal("GREEN", detail)
 
-
-# ─── Phase C3: Bee colony loss (USDA NASS) ───────────────────────────────────
 
 def get_bee_colony_loss() -> Dict[str, Any]:
     """Annual honey bee colony loss count from USDA NASS QuickStats API."""
@@ -2802,10 +2916,6 @@ def get_bee_colony_loss() -> Dict[str, Any]:
         result["note"] = str(e)[:80]
     return result
 
-
-
-
-# ─── Phase D: OSINT expansion ─────────────────────────────────────────────────
 
 
 
@@ -2994,7 +3104,6 @@ def get_tsa_throughput_wow_pct() -> Optional[float]:
         r = _session.get(
             "https://www.tsa.gov/travel/passenger-volumes",
             timeout=HTTP_TIMEOUT,
-            headers={"User-Agent": _USER_AGENT},
         )
         if r.status_code != 200:
             return None
@@ -3026,13 +3135,13 @@ def get_tsa_throughput_wow_pct() -> Optional[float]:
 def get_github_gme_commits() -> Optional[int]:
     """Count public GitHub commits across GameStop org repos in last 30 days."""
     since   = (_today() - dt.timedelta(days=30)).strftime("%Y-%m-%dT00:00:00Z")
-    headers = {"User-Agent": _USER_AGENT,
-               "Accept": "application/vnd.github+json"}
+    _gh_accept = "application/vnd.github+json"
     for org in ("GameStop", "gamestop-corp", "gamestop"):
         try:
             resp = _session.get(
                 f"https://api.github.com/orgs/{org}/repos",
-                headers=headers, timeout=HTTP_TIMEOUT,
+                headers={"Accept": _gh_accept},
+                timeout=HTTP_TIMEOUT,
             )
             if resp.status_code != 200:
                 continue
@@ -3041,7 +3150,8 @@ def get_github_gme_commits() -> Optional[int]:
                 c = _session.get(
                     f"https://api.github.com/repos/{org}/{repo['name']}/commits",
                     params={"since": since, "per_page": "100"},
-                    headers=headers, timeout=HTTP_TIMEOUT,
+                    headers={"Accept": _gh_accept},
+                    timeout=HTTP_TIMEOUT,
                 )
                 if c.status_code == 200:
                     total += len(c.json())
@@ -3063,7 +3173,6 @@ def get_gme_ftd() -> Dict[str, Any]:
     import zipfile, io
 
     today   = _today()
-    headers = {"User-Agent": _USER_AGENT}
 
     # Candidate (year, month, half) tuples, newest first — look back ~2 months
     candidates: List[Tuple[int, int, str]] = []
@@ -3079,7 +3188,7 @@ def get_gme_ftd() -> Dict[str, Any]:
         url = (f"https://www.sec.gov/files/data/fails-deliver-data/"
                f"cnsfails{yr:04d}{mo:02d}{half}.zip")
         try:
-            resp = _session.get(url, headers=headers, timeout=30)
+            resp = _session.get(url, headers={"User-Agent": _next_identified_ua()}, timeout=30)
             if resp.status_code != 200:
                 continue
             with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
@@ -3118,7 +3227,6 @@ def get_gme_ftd() -> Dict[str, Any]:
 
 
 
-# ── Phase 3A: Cuts priced in (3-month SOFR vs EFFR) ──────────────────────────
 def get_cuts_priced_in() -> Optional[float]:
     """Number of 25bp cuts priced in over 3-month horizon via SOFR90DAYAVG vs EFFR."""
     effr    = get_fred_value("EFFR",          lookback_days=5)
@@ -3130,7 +3238,6 @@ def get_cuts_priced_in() -> Optional[float]:
 
 
 
-# ── Phase 3B: Bank stress proxy (XLF IV/RV + deposit flow) ───────────────────
 def get_bank_stress_proxy() -> Dict[str, Optional[float]]:
     """XLF 30d implied vol / 30d realized vol ratio, plus FRED deposit flow."""
     result: Dict[str, Optional[float]] = {"iv_rv_ratio": None, "deposit_wow_pct": None}
@@ -3164,7 +3271,6 @@ def get_bank_stress_proxy() -> Dict[str, Optional[float]]:
 
 
 
-# ── Phase 3C: Earnings revision breadth (yfinance analyst targets) ────────────
 _REVISION_SAMPLE = [
     "JPM", "BAC", "GS", "MS", "C", "WFC", "XOM", "CVX", "AAPL", "MSFT",
     "AMZN", "GOOGL", "META", "NVDA", "TSLA", "HD", "WMT", "PG", "JNJ", "UNH",
@@ -3203,17 +3309,16 @@ def get_earnings_revision_breadth() -> Optional[float]:
     return downs / total
 
 
-# ── Phase Kali-2A: Financial news RSS sentiment ───────────────────────────────
-
-_NEWS_RSS_FEEDS = [
-    "https://feeds.reuters.com/reuters/businessNews",
-    "https://feeds.reuters.com/reuters/UKbusiness",
-    "https://www.ft.com/rss/home/uk",
-    "https://rss.app/feeds/markets.xml",          # MarketWatch markets RSS
-    "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=10000664",
-    "https://finance.yahoo.com/rss/topfinstories",
-    "https://feeds.a.dj.com/rss/RSSMarketsMain.xml",  # WSJ markets
-    "https://www.wsj.com/xml/rss/3_7085.xml",
+# (url, credibility_weight) — primary sources 3x, aggregators 1x
+_NEWS_RSS_FEEDS: list[tuple[str, float]] = [
+    ("https://www.ft.com/rss/home/uk",                                                          3.0),
+    ("https://feeds.a.dj.com/rss/RSSMarketsMain.xml",                                           3.0),
+    ("https://www.wsj.com/xml/rss/3_7085.xml",                                                  3.0),
+    ("https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=10000664",     2.0),
+    ("https://www.marketwatch.com/rss/topstories",                                              1.5),
+    ("https://finance.yahoo.com/rss/topfinstories",                                             1.0),
+    ("https://www.investing.com/rss/news_285.rss",                                              1.0),
+    ("https://rss.app/feeds/markets.xml",                                                       0.5),
 ]
 
 _news_cache: Dict[str, Any] = {}   # keyed by date string
@@ -3234,41 +3339,46 @@ def get_financial_news_sentiment() -> Dict[str, Any]:
         _log_fetch_error("NEWS_RSS:import", ImportError("pip install feedparser"))
         return {}
 
-    headlines: list[tuple[str, float]] = []  # (text, compound)
+    headlines: list[tuple[str, float, float]] = []  # (text, compound, weight)
+    seen_titles: set[str] = set()
 
-    for url in _NEWS_RSS_FEEDS:
+    for url, weight in _NEWS_RSS_FEEDS:
         try:
             r = _session.get(url, timeout=HTTP_TIMEOUT)
             feed = feedparser.parse(r.text)
             for entry in feed.entries[:15]:
-                text = entry.get("title", "") + " " + entry.get("summary", "")[:200]
-                text = text.strip()
-                if not text:
+                title = entry.get("title", "").strip()
+                if not title:
                     continue
-                score = _sentiment_compound(text)
+                # dedup: normalize title to lower-alphanum fingerprint
+                fp = "".join(c for c in title.lower() if c.isalnum())[:60]
+                if fp in seen_titles:
+                    continue
+                seen_titles.add(fp)
+                text = title + " " + entry.get("summary", "")[:200]
+                score = _sentiment_compound(text.strip())
                 if score is not None:
-                    headlines.append((text, score))
+                    headlines.append((title, score, weight))
         except Exception as exc:
             _log_fetch_error(f"NEWS_RSS:{url[:40]}", exc)
 
     if not headlines:
         return {}
 
-    compound = sum(s for _, s in headlines) / len(headlines)
+    total_weight = sum(w for _, _, w in headlines)
+    compound = sum(s * w for _, s, w in headlines) / total_weight
     sorted_headlines = sorted(headlines, key=lambda x: x[1])
     result = {
         "compound":    round(compound, 4),
         "n_headlines": len(headlines),
-        "top_bearish": [t for t, _ in sorted_headlines[:3]],
-        "top_bullish": [t for t, _ in reversed(sorted_headlines[-3:])],
+        "top_bearish": [t for t, _, _ in sorted_headlines[:3]],
+        "top_bullish": [t for t, _, _ in reversed(sorted_headlines[-3:])],
     }
     _news_cache["date"]   = today_key
     _news_cache["result"] = result
     _log_fetch_ok("NEWS_RSS:sentiment")
     return result
 
-
-# ── Phase Kali-2C: EDGAR auditor/entity metadata enrichment ──────────────────
 
 def get_edgar_auditor_surge() -> Dict[str, Any]:
     """
@@ -3288,7 +3398,7 @@ def get_edgar_auditor_surge() -> Dict[str, Any]:
                 f"&dateRange=custom&startdt={date_start}&enddt={date_end}"
                 "&forms=10-K,10-Q,8-K&hits.hits._source=file_date,entity_name",
                 timeout=HTTP_TIMEOUT,
-                headers={"User-Agent": "MarketWatcher research@example.com"},
+                headers={"User-Agent": _next_identified_ua()},
             )
             if r.status_code != 200:
                 return set()

@@ -21,9 +21,13 @@ import streamlit as st
 from dotenv import load_dotenv
 load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env"))
 
+_GME_WARROOM_ENABLED = os.getenv("ENABLE_GME_WARROOM", "0").strip().lower() in ("1", "true", "yes")
 try:
-    from dashboard import gme_warroom as _gwr
-    _GWR_AVAILABLE = True
+    if _GME_WARROOM_ENABLED:
+        from dashboard import gme_warroom as _gwr
+        _GWR_AVAILABLE = True
+    else:
+        _GWR_AVAILABLE = False
 except Exception:
     _GWR_AVAILABLE = False
 
@@ -240,6 +244,7 @@ CATEGORIES = {
         "GME FTD daily",
     ],
     "INSIDER / FLOW": [
+        "Congressional trading clusters",
         "Form 4 insider clusters",
         "RC/DFV/Burry tweet watch",
         "StockTwits GME bullish%",
@@ -248,8 +253,9 @@ CATEGORIES = {
 }
 
 # ── Permanent data-gap stubs (always N/A — no free public source) ─────────────
+# Cross-currency basis requires Bloomberg/Refinitiv — no free equivalent exists.
 KNOWN_STUBS: frozenset[str] = frozenset({
-    "FINRA ATS dark pool share",
+    "Cross-currency basis",
 })
 
 # ── Category weights for factor-weighted composite score ──────────────────────
@@ -300,23 +306,19 @@ METRIC_STALENESS: dict[str, int] = {
     "SOFR daily volume":                  2,
     "SOFR–BGCR spread":                  2,
     "BGCR–TGCR spread":                  2,
-    # Phase A1-A5
     "Auction tail (2Y/10Y/30Y)":         7,
     "Congressional trading clusters":    3,
     "FOMC tone (hawk/dove NLP)":         7,
     "FINRA short ratio (S&P basket)":    2,
     "Form 4 insider clusters":           2,
-    # Phase B1-B5
     "RC/DFV/Burry tweet watch":          1,
     "Power grid demand YoY (EIA)":       7,
     "Reddit fin sentiment (WSB/Stonk)":  1,
     "AIS vessel traffic (Malacca/LA)":   1,
     "Real-time CPI basket":              14,
-    # Phase C1-C4
     "Men's Underwear Index (HBI)":       90,
     "Steam concurrent players":          1,
     "Bee colony loss (USDA NASS)":       365,
-    # Phase D — OSINT expansion
     "KCFSI (Kansas City FSI)":           30,
     "FDIC bank failures (90d)":          1,
     "StockTwits GME bullish%":           1,
@@ -814,6 +816,140 @@ def render_boot_sequence() -> None:
     st.rerun()
 
 
+# ── NYSE market calendar ──────────────────────────────────────────────────────
+from datetime import timedelta
+
+_NYSE_HOLIDAYS: dict[date, str] = {
+    # 2025
+    date(2025,  1,  1): "New Year's Day",
+    date(2025,  1, 20): "MLK Day",
+    date(2025,  2, 17): "Presidents' Day",
+    date(2025,  4, 18): "Good Friday",
+    date(2025,  5, 26): "Memorial Day",
+    date(2025,  6, 19): "Juneteenth",
+    date(2025,  7,  4): "Independence Day",
+    date(2025,  9,  1): "Labor Day",
+    date(2025, 11, 27): "Thanksgiving",
+    date(2025, 12, 25): "Christmas",
+    # 2026
+    date(2026,  1,  1): "New Year's Day",
+    date(2026,  1, 19): "MLK Day",
+    date(2026,  2, 16): "Presidents' Day",
+    date(2026,  4,  3): "Good Friday",
+    date(2026,  5, 25): "Memorial Day",
+    date(2026,  6, 19): "Juneteenth",
+    date(2026,  7,  3): "Independence Day (obs.)",
+    date(2026,  9,  7): "Labor Day",
+    date(2026, 11, 26): "Thanksgiving",
+    date(2026, 12, 25): "Christmas",
+}
+
+def _third_friday(year: int, month: int) -> date:
+    d = date(year, month, 1)
+    return d + timedelta(days=(4 - d.weekday()) % 7 + 14)
+
+def _calendar_flags(d: date) -> list[str]:
+    """Return list of notable labels for the given date."""
+    flags = []
+    if d in _NYSE_HOLIDAYS:
+        flags.append(f"⛔ {_NYSE_HOLIDAYS[d]}")
+    tf = _third_friday(d.year, d.month)
+    if d == tf:
+        if d.month in (3, 6, 9, 12):
+            flags.append("⚡ QUAD WITCHING")
+        else:
+            flags.append("⚡ MONTHLY OPEX")
+    # Also flag the day before quad-witching ("witch's eve")
+    if d.month in (3, 6, 9, 12) and d == tf - timedelta(days=1):
+        flags.append("◈ QUAD EVE")
+    return flags
+
+def _next_trading_day(d: date) -> date:
+    """Return the next NYSE trading day after d."""
+    nxt = d + timedelta(days=1)
+    while nxt.weekday() >= 5 or nxt in _NYSE_HOLIDAYS:
+        nxt += timedelta(days=1)
+    return nxt
+
+def _market_clock_html() -> str:
+    """Return sidebar HTML block with live-ish NYSE market status."""
+    try:
+        from zoneinfo import ZoneInfo
+        et_tz = ZoneInfo("America/New_York")
+    except Exception:
+        et_tz = timezone(timedelta(hours=-5))  # crude EST fallback
+
+    now   = datetime.now(et_tz)
+    today = now.date()
+    t     = now.time()
+
+    _OPEN  = dt.time(9, 30)
+    _CLOSE = dt.time(16,  0)
+    _PRE   = dt.time( 4,  0)
+    _AH    = dt.time(20,  0)
+
+    def _hm(seconds: float) -> str:
+        m = int(seconds // 60)
+        h, m = divmod(m, 60)
+        return f"{h}h {m:02d}m" if h else f"{m}m"
+
+    holiday = _NYSE_HOLIDAYS.get(today)
+    weekend = today.weekday() >= 5
+
+    if holiday:
+        status     = "CLOSED"
+        detail     = holiday
+        status_col = OB["amber"]
+    elif weekend:
+        ntd        = _next_trading_day(today)
+        status     = "CLOSED"
+        detail     = f"Weekend — next: {ntd:%a %b %-d}" if sys.platform != "win32" else f"Weekend — next: {ntd.strftime('%a %b %d').lstrip('0')}"
+        status_col = OB["text_dim"]
+    elif _OPEN <= t < _CLOSE:
+        close_dt   = now.replace(hour=16, minute=0, second=0, microsecond=0)
+        status     = "OPEN"
+        detail     = f"Closes in {_hm((close_dt - now).total_seconds())}"
+        status_col = OB["green"]
+    elif _PRE <= t < _OPEN:
+        open_dt    = now.replace(hour=9, minute=30, second=0, microsecond=0)
+        status     = "PRE-MKT"
+        detail     = f"Opens in {_hm((open_dt - now).total_seconds())}"
+        status_col = OB["amber"]
+    elif _CLOSE <= t < _AH:
+        status     = "AFTER-HRS"
+        detail     = "Extended session active"
+        status_col = OB["amber"]
+    else:
+        ntd        = _next_trading_day(today)
+        status     = "CLOSED"
+        detail     = f"Next: {ntd:%a %b %-d}" if sys.platform != "win32" else f"Next: {ntd.strftime('%a %b %d')}"
+        status_col = OB["text_dim"]
+
+    flags     = _calendar_flags(today)
+    flags_html = "".join(
+        f'<div style="font-size:9px;color:{OB["amber"]};letter-spacing:.08em;'
+        f'margin-top:3px;">{f}</div>'
+        for f in flags
+    )
+
+    return _html(f"""
+<div style="font-family:'Roboto Mono',monospace;background:{OB['bg_panel']};
+            border-top:1px solid {OB['border']};padding:10px 12px 8px;margin:0 -1rem;">
+  <div style="font-size:7.5px;color:{OB['text_dim']};letter-spacing:.22em;
+              margin-bottom:6px;">NYSE MARKET CLOCK</div>
+  <div style="font-size:18px;font-weight:700;color:{OB['text_fg']};
+              letter-spacing:.06em;line-height:1;">{now.strftime("%H:%M")} ET</div>
+  <div style="font-size:9px;color:{OB['text_dim']};margin-top:1px;">
+    {now.strftime("%a, %d %b %Y")}</div>
+  <div style="margin-top:6px;display:flex;align-items:center;gap:6px;">
+    <span style="font-size:10px;font-weight:700;color:{status_col};
+                 letter-spacing:.1em;">{status}</span>
+    <span style="font-size:8.5px;color:{OB['text_dim']};">{detail}</span>
+  </div>
+  {flags_html}
+</div>""")
+
+
 # ── Sidebar navigation ─────────────────────────────────────────────────────────
 _NAV_SECTIONS = [
     "DASHBOARD",
@@ -831,6 +967,10 @@ _NAV_SECTIONS = [
     "TWEET × PRICE",
     "MACRO CALENDAR",
     "CO-OCCURRENCE",
+    "SCORE WATERFALL",
+    "LEAD / LAG",
+    "DATA HEALTH",
+    "METRIC DRILL-DOWN",
 ]
 
 
@@ -878,6 +1018,8 @@ def _render_sidebar(composite: str, w_score: int, counts: dict, latest_date) -> 
             key="_mw_nav",
             label_visibility="collapsed",
         )
+
+        st.markdown(_market_clock_html(), unsafe_allow_html=True)
 
     return active  # type: ignore[return-value]
 
@@ -3183,7 +3325,10 @@ def render_gameshire_warroom() -> None:
 </div>"""), unsafe_allow_html=True)
 
     if not _GWR_AVAILABLE:
-        st.warning("gme_warroom module not available — check import error above.")
+        if not _GME_WARROOM_ENABLED:
+            st.info("Gameshire War Room is disabled. Set `ENABLE_GME_WARROOM=1` in `.env` to enable.")
+        else:
+            st.warning("gme_warroom module not available — check import error above.")
         _render_bingo_subtab()
         return
 
@@ -3921,10 +4066,36 @@ def main() -> None:
     all_df, frames = load_data()
 
     if all_df.empty:
-        st.markdown(
-            f'<div style="color:{OB["red"]};font-family:Roboto Mono,monospace;'
-            f'font-size:13px;padding:24px;">⚠ NO DATA — run market_dashboard.py first</div>',
-            unsafe_allow_html=True)
+        db_exists = os.path.exists(_DB_PATH)
+        bg  = OB.get("bg_panel", "#0d1117")
+        brd = OB.get("border",   "#1e2d3d")
+        grn = OB.get("green",    "#00c97d")
+        amb = OB.get("amber",    "#ffb800")
+        txt = OB.get("text_dim", "#5a7a9a")
+        st.markdown(_html(f"""
+<div style="font-family:'Roboto Mono',monospace;background:{bg};border:1px solid {brd};
+            border-radius:8px;padding:32px 36px;max-width:680px;margin:48px auto;">
+  <div style="font-size:11px;color:{amb};letter-spacing:.2em;margin-bottom:8px;">
+    {"FIRST RUN — NO DATABASE FOUND" if not db_exists else "NO SCAN DATA — DATABASE EMPTY"}</div>
+  <div style="font-size:20px;font-weight:700;color:#e0e8f0;margin-bottom:24px;">
+    MarketWatcher needs a data scan to start.</div>
+  <div style="color:{txt};font-size:12px;line-height:1.9;">
+    <div style="color:{grn};margin-bottom:4px;">Step 1 — Configure your API keys</div>
+    Copy <code style="color:{amb};">.env.example</code> to <code style="color:{amb};">.env</code>
+    and add at minimum <code style="color:{amb};">FRED_API_KEY</code>
+    and <code style="color:{amb};">APP_USER_AGENT</code>.<br><br>
+    <div style="color:{grn};margin-bottom:4px;">Step 2 — Run the data scanner</div>
+    Open a terminal in the project root and run:<br>
+    <code style="color:#c0d8f0;background:#0a1520;padding:4px 8px;border-radius:4px;
+                 display:inline-block;margin:4px 0;">python market_dashboard.py</code><br><br>
+    <div style="color:{grn};margin-bottom:4px;">Step 3 — Reload this dashboard</div>
+    Press <kbd style="color:{amb};">F5</kbd> or click the reload button above.
+    The dashboard will populate automatically once the scan completes.<br><br>
+    <div style="color:{txt};font-size:10px;">
+      Tip: schedule nightly scans via Task Scheduler (Windows) or cron (Linux/WSL)
+      to keep signals fresh.</div>
+  </div>
+</div>"""), unsafe_allow_html=True)
         return
 
     latest_date = max(frames.keys())
@@ -3972,8 +4143,26 @@ def main() -> None:
         "TWEET × PRICE":      lambda: _sv.render_tweet_price() if _SV_AVAILABLE else st.info("signal_views not available"),
         "MACRO CALENDAR":     lambda: _sv.render_macro_calendar(all_df, CATEGORIES, CATEGORY_WEIGHTS, KNOWN_STUBS) if _SV_AVAILABLE else st.info("signal_views not available"),
         "CO-OCCURRENCE":      lambda: _sv.render_cooccurrence(all_df, CATEGORIES) if _SV_AVAILABLE else st.info("signal_views not available"),
+        "SCORE WATERFALL":    lambda: _sv.render_score_waterfall(latest_df, CATEGORIES, CATEGORY_WEIGHTS, KNOWN_STUBS) if _SV_AVAILABLE else st.info("signal_views not available"),
+        "LEAD / LAG":         lambda: _sv.render_lead_lag(all_df, CATEGORIES) if _SV_AVAILABLE else st.info("signal_views not available"),
+        "DATA HEALTH":        lambda: _sv.render_data_health() if _SV_AVAILABLE else st.info("signal_views not available"),
+        "METRIC DRILL-DOWN":  lambda: _sv.render_metric_drilldown(all_df) if _SV_AVAILABLE else st.info("signal_views not available"),
     }
-    _NAV_DISPATCH.get(active or "DASHBOARD", lambda: None)()
+    try:
+        _NAV_DISPATCH.get(active or "DASHBOARD", lambda: None)()
+    except Exception as _tab_exc:
+        import traceback as _tb
+        bg = OB.get("bg_panel", "#0d1117")
+        rd = OB.get("red", "#ff3520")
+        st.markdown(
+            f'<div style="background:{bg};border:1px solid {rd};border-radius:6px;'
+            f'padding:18px;font-family:monospace;">'
+            f'<span style="color:{rd};font-weight:700;">TAB ERROR — {active}</span><br>'
+            f'<span style="color:#ccc;font-size:12px;">{_tab_exc}</span></div>',
+            unsafe_allow_html=True,
+        )
+        with st.expander("Traceback"):
+            st.code(_tb.format_exc(), language="python")
 
 
 if __name__ == "__main__":
