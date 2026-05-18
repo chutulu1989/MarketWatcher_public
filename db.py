@@ -99,7 +99,7 @@ def _z_score(val: float, history: List[float]) -> Optional[float]:
 
 # ---------- Database ----------
 def db_connect() -> sqlite3.Connection:
-    con = sqlite3.connect(DB_PATH)
+    con = sqlite3.connect(DB_PATH, timeout=10)
     con.execute("PRAGMA foreign_keys=ON")
     return con
 
@@ -207,23 +207,22 @@ def db_save_observation(con: sqlite3.Connection, run_id: int,
     """, (run_id, metric_id, signal, val_num, val_text, details, source, int(bool(is_stale))))
 
 def db_finalize(con: sqlite3.Connection, run_id: int) -> None:
-    try:
-        con.commit()
-        count = con.execute(
-            "SELECT COUNT(*) FROM observations WHERE run_id=?", (run_id,)
-        ).fetchone()[0]
-        if count > 0:
-            print(f"✅ Database update complete ({count} observations for run_id {run_id}).")
-        else:
-            print(f"⚠️ Database update failed or empty for run_id {run_id}.")
-    except Exception as e:
-        print(f"❌ Database commit error: {e}")
+    con.commit()
+    count = con.execute(
+        "SELECT COUNT(*) FROM observations WHERE run_id=?", (run_id,)
+    ).fetchone()[0]
+    if count > 0:
+        print(f"✅ Database update complete ({count} observations for run_id {run_id}).")
+    else:
+        print(f"⚠️ Database update failed or empty for run_id {run_id}.")
 
 _API_KEY_PAT = re.compile(r"([a-f0-9]{32,}|[A-Za-z0-9_\-]{20,})")
 
 def _scrub_secrets(msg: str) -> str:
     """Replace embedded API keys / tokens in error messages with [REDACTED]."""
-    env_vals = {v for k, v in os.environ.items() if "KEY" in k or "TOKEN" in k or "SECRET" in k if len(v) >= 16}
+    env_vals = {v for k, v in os.environ.items()
+                if any(kw in k for kw in ("KEY", "TOKEN", "SECRET", "PASS", "PASSWORD"))
+                if len(v) >= 8}
     for val in env_vals:
         msg = msg.replace(val, "[REDACTED]")
     return msg

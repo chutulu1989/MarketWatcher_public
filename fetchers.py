@@ -5,7 +5,7 @@ All get_*() functions live here, plus the three stateful scorers
 read module-level history lists populated by their matching getters.
 """
 from __future__ import annotations
-import os, sys, math, json, re, time, datetime as dt
+import os, sys, math, json, re, time, datetime as dt, hmac, hashlib
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
 from pathlib import Path
 from statistics import mean
@@ -78,6 +78,7 @@ EIA_API_KEY     = os.getenv("EIA_API_KEY", "")       # free reg: eia.gov/opendat
 _AIS_API_KEY    = os.getenv("AIS_API_KEY",  "")      # aisstream.io free tier
 _NASS_API_KEY   = os.getenv("NASS_API_KEY", "")      # quickstats.nass.usda.gov free
 _BLS_API_KEY    = os.getenv("BLS_API_KEY",  "")      # bls.gov/developers/ free
+_USER_AGENT     = os.getenv("APP_USER_AGENT", "MarketWatcher/1.0 research@example.com")
 
 # ---------- Setup ----------
 ROOT       = os.path.dirname(os.path.abspath(__file__))
@@ -93,6 +94,30 @@ fred = Fred(api_key=FRED_API_KEY) if FRED_API_KEY else None
 
 if QUANDL_API_KEY:
     ndl.ApiConfig.api_key = QUANDL_API_KEY  # type: ignore[assignment]
+
+# Metrics that used a stale/cached data path during the current run.
+# Cleared at the top of each _run() call in market_dashboard.py.
+_stale_metrics: set[str] = set()
+
+# ---------- Cache signing ----------
+_CACHE_SIGNING_KEY = os.getenv("CACHE_SIGNING_KEY", "").encode()
+
+def _sign_cache(content: bytes) -> str:
+    if not _CACHE_SIGNING_KEY:
+        return ""
+    return hmac.new(_CACHE_SIGNING_KEY, content, hashlib.sha256).hexdigest()
+
+def _verify_cache(content: bytes, sig_path: Path) -> bool:
+    if not _CACHE_SIGNING_KEY:
+        return True
+    if not sig_path.exists():
+        return False
+    try:
+        expected = sig_path.read_text(encoding="ascii").strip()
+        actual   = hmac.new(_CACHE_SIGNING_KEY, content, hashlib.sha256).hexdigest()
+        return hmac.compare_digest(actual, expected)
+    except Exception:
+        return False
 
 __all__ = [
     # ── Infrastructure (used by market_dashboard.py) ───────────────────────────
@@ -282,11 +307,56 @@ _OSINT_CONFIG_DEFAULT: Dict[str, Any] = {
 }
 
 
+def _validate_osint_cfg(cfg: Any) -> list[str]:
+    """Return list of validation error strings; empty list = valid."""
+    errors: list[str] = []
+    if not isinstance(cfg, dict):
+        return ["root must be a JSON object"]
+    gt = cfg.get("google_trends")
+    if gt is not None:
+        if not isinstance(gt, dict):
+            errors.append("google_trends must be an object")
+        else:
+            if not isinstance(gt.get("enabled", True), bool):
+                errors.append("google_trends.enabled must be bool")
+            ch = gt.get("cache_hours", 4)
+            if not isinstance(ch, (int, float)) or ch <= 0:
+                errors.append("google_trends.cache_hours must be a positive number")
+            terms = gt.get("terms", [])
+            if not isinstance(terms, list):
+                errors.append("google_trends.terms must be an array")
+            else:
+                for i, t in enumerate(terms):
+                    if not isinstance(t, dict):
+                        errors.append(f"google_trends.terms[{i}] must be an object")
+                        continue
+                    if not isinstance(t.get("term", ""), str):
+                        errors.append(f"google_trends.terms[{i}].term must be string")
+                    if not isinstance(t.get("enabled", True), bool):
+                        errors.append(f"google_trends.terms[{i}].enabled must be bool")
+    srcs = cfg.get("sources")
+    if srcs is not None:
+        if not isinstance(srcs, dict):
+            errors.append("sources must be an object")
+        else:
+            for key, val in srcs.items():
+                if not isinstance(val, dict):
+                    errors.append(f"sources.{key} must be an object")
+                elif not isinstance(val.get("enabled", True), bool):
+                    errors.append(f"sources.{key}.enabled must be bool")
+    return errors
+
+
 def load_osint_config() -> Dict[str, Any]:
     """Load osint_config.json, writing defaults if missing. Never raises."""
     try:
         if OSINT_CONFIG_PATH.exists():
             cfg = json.loads(OSINT_CONFIG_PATH.read_text(encoding="utf-8"))
+            errs = _validate_osint_cfg(cfg)
+            if errs:
+                _log_fetch_error("osint_config.json:schema", ValueError("; ".join(errs)))
+                save_osint_config(_OSINT_CONFIG_DEFAULT)
+                return _OSINT_CONFIG_DEFAULT.copy()
             # Merge any missing default keys so new source additions auto-appear
             for k, v in _OSINT_CONFIG_DEFAULT["sources"].items():
                 cfg.setdefault("sources", {}).setdefault(k, v)
@@ -418,7 +488,10 @@ def get_srf_usage_total() -> Optional[float]:
         if not isinstance(ops, list) or not ops:
             continue
         try:
-            last = sorted(ops, key=lambda x: x.get("operationDate", x.get("tradeDate", "")))[-1]
+            valid_ops = [x for x in ops if x.get("operationDate") or x.get("tradeDate")]
+            if not valid_ops:
+                continue
+            last = max(valid_ops, key=lambda x: x.get("operationDate") or x.get("tradeDate") or "")
             for fld in ("totalAmtAccepted", "totalAccepted", "total_accepted", "accepted",
                         "totalAmtSubmitted"):
                 raw = last.get(fld)
@@ -446,12 +519,13 @@ def get_vix_futures_m1_m2() -> Dict[str, Optional[float]]:
         except Exception as exc:
             _log_fetch_error("NDL:CHRIS/CBOE_VX1-VX2", exc)
     try:
-        vix  = yf.Ticker("^VIX").history(period="5d")["Close"].dropna()
+        vix   = yf.Ticker("^VIX").history(period="5d")["Close"].dropna()
         vix3m = yf.Ticker("^VIX3M").history(period="5d")["Close"].dropna()
         if not vix.empty and not vix3m.empty:
             out["m1"]       = float(vix.iloc[-1])
             out["m2"]       = float(vix3m.iloc[-1])
             out["fallback"] = True
+            _stale_metrics.add("VIX curve (M1 vs M2)")
     except Exception as exc:
         _log_fetch_error("Yahoo:^VIX/^VIX3M", exc)
     return out
@@ -492,7 +566,10 @@ def get_fed_securities_lending() -> Optional[float]:
     if not ops:
         return None
     try:
-        last = sorted(ops, key=lambda x: x.get("operationDate", x.get("tradeDate", "")))[-1]
+        valid_ops = [x for x in ops if x.get("operationDate") or x.get("tradeDate")]
+        if not valid_ops:
+            return None
+        last = max(valid_ops, key=lambda x: x.get("operationDate") or x.get("tradeDate") or "")
         return _nyf_sec_lending_val(last)
     except Exception:
         return None
@@ -522,7 +599,10 @@ def get_primary_dealer_net_ust() -> Optional[float]:
         if not isinstance(rows, list) or not rows:
             continue
         try:
-            last = sorted(rows, key=lambda x: x.get("asOfDate", x.get("date", "")))[-1]
+            valid_rows = [x for x in rows if x.get("asOfDate") or x.get("date")]
+            if not valid_rows:
+                continue
+            last = max(valid_rows, key=lambda x: x.get("asOfDate") or x.get("date") or "")
             for fld in ("netUSTreasuries", "netUST", "net_ust", "netPosition"):
                 raw = last.get(fld)
                 if raw is not None:
@@ -590,7 +670,12 @@ def get_ust_repo_fails() -> Optional[float]:
         if not isinstance(rows, list) or not rows:
             continue
         try:
-            last = sorted(rows, key=lambda x: x.get("effectiveDate", x.get("tradeDate", x.get("date", ""))))[-1]
+            valid_rows = [x for x in rows
+                         if x.get("effectiveDate") or x.get("tradeDate") or x.get("date")]
+            if not valid_rows:
+                continue
+            last = max(valid_rows,
+                       key=lambda x: x.get("effectiveDate") or x.get("tradeDate") or x.get("date") or "")
             for fld in ("fails", "totalFails", "failsAmount", "amount", "value"):
                 raw = last.get(fld)
                 if raw is not None:
@@ -940,6 +1025,7 @@ def get_jgb_10y_mom_bps() -> Optional[float]:
     try:
         fs = fred.get_series("IRLTLT01JPM156N", observation_start=recent_days(90)).dropna()
         if len(fs) >= 2:
+            _stale_metrics.add("JGB 10Y velocity (MoM bps)")
             return (float(fs.iloc[-1]) - float(fs.iloc[-2])) * 100.0
     except Exception as exc:
         _log_fetch_error("FRED:IRLTLT01JPM156N(jgb_mom)", exc)
@@ -1582,7 +1668,11 @@ _GT_CACHE_TTL_HOURS = 4
 def _save_gt_cache(data: dict) -> None:
     try:
         payload = {**data, "ts": dt.datetime.now(dt.timezone.utc).timestamp()}
-        _GT_CACHE_PATH.write_text(json.dumps(payload), encoding="utf-8")
+        content = json.dumps(payload).encode()
+        _GT_CACHE_PATH.write_bytes(content)
+        sig = _sign_cache(content)
+        if sig:
+            _GT_CACHE_PATH.with_suffix(".sig").write_text(sig, encoding="ascii")
     except Exception:
         pass
 
@@ -1603,10 +1693,14 @@ def get_google_trends() -> Dict[str, Optional[float]]:
     cached: dict = {}
     try:
         if _GT_CACHE_PATH.exists():
-            raw   = json.loads(_GT_CACHE_PATH.read_text(encoding="utf-8"))
-            age_h = (dt.datetime.now(dt.timezone.utc).timestamp() - raw.get("ts", 0)) / 3600
-            if age_h < ttl_hours:
-                cached = {k: v for k, v in raw.items() if k != "ts"}
+            content = _GT_CACHE_PATH.read_bytes()
+            if not _verify_cache(content, _GT_CACHE_PATH.with_suffix(".sig")):
+                _log_fetch_error("GT_CACHE:integrity", ValueError("HMAC mismatch — cache bypassed"))
+            else:
+                raw   = json.loads(content)
+                age_h = (dt.datetime.now(dt.timezone.utc).timestamp() - raw.get("ts", 0)) / 3600
+                if age_h < ttl_hours:
+                    cached = {k: v for k, v in raw.items() if k != "ts"}
     except Exception:
         pass
     if cached:
@@ -1763,10 +1857,19 @@ def get_zillow_rent_yoy() -> Optional[float]:
             and (_today() - dt.date.fromtimestamp(_ZILLOW_CACHE.stat().st_mtime)).days < _ZILLOW_CACHE_DAYS
         )
         if use_cache:
+            cached_bytes = _ZILLOW_CACHE.read_bytes()
+            if not _verify_cache(cached_bytes, _ZILLOW_CACHE.with_suffix(".sig")):
+                _log_fetch_error("ZILLOW_CACHE:integrity", ValueError("HMAC mismatch — cache bypassed"))
+                use_cache = False
+        if use_cache:
+            _stale_metrics.add("Zillow rent vs CPI shelter lead")
             df = pd.read_csv(_ZILLOW_CACHE)
         else:
             df = pd.read_csv(ZILLOW_ZORI_URL)
             df.to_csv(_ZILLOW_CACHE, index=False)
+            sig = _sign_cache(_ZILLOW_CACHE.read_bytes())
+            if sig:
+                _ZILLOW_CACHE.with_suffix(".sig").write_text(sig, encoding="ascii")
         # Search all early text columns for the "United States" national row
         us_row = pd.DataFrame()
         for col in ["RegionName", "region_name", "Name"] + list(df.columns[:5]):
@@ -1845,10 +1948,12 @@ def get_edgar_going_concern() -> Dict[str, Optional[float]]:
     end   = _today().isoformat()
     start = (_today() - dt.timedelta(days=30)).isoformat()
     count_30d = _edgar_gc_count(start, end)
+    time.sleep(0.12)
     # Prior-year same 30-day window — controls for Q1/Q4 seasonal audit spikes
     py_end   = (_today() - dt.timedelta(days=365)).isoformat()
     py_start = (_today() - dt.timedelta(days=395)).isoformat()
     count_prior_year = _edgar_gc_count(py_start, py_end)
+    time.sleep(0.12)
     # 12 monthly buckets for z-score baseline
     monthly = []
     for i in range(2, 14):
@@ -1857,6 +1962,7 @@ def get_edgar_going_concern() -> Dict[str, Optional[float]]:
         c = _edgar_gc_count(m_start, m_end)
         if c is not None:
             monthly.append(c)
+        time.sleep(0.12)
     avg_12m = (sum(monthly) / len(monthly)) if monthly else None
     return {"count_30d": count_30d, "avg_12m": avg_12m, "count_prior_year": count_prior_year}
 
@@ -2120,7 +2226,7 @@ def get_insider_cluster_count() -> Dict[str, Any]:
     result: Dict[str, Any] = {"cluster_count": None, "companies": []}
     start_dt = (_today() - dt.timedelta(days=14)).isoformat()
     end_dt   = _today().isoformat()
-    headers  = {"User-Agent": "MarketWatcher/1.0 chutulu@gmail.com"}
+    headers  = {"User-Agent": _USER_AGENT}
     try:
         r = _session.get(
             "https://efts.sec.gov/LATEST/search-index",
@@ -2364,7 +2470,7 @@ _reddit_hist: List[float] = []
 def get_reddit_sentiment() -> Dict[str, Any]:
     """Pull last 100 posts from 4 finance subreddits; return weighted VADER compound."""
     result: Dict[str, Any] = {"compound": None, "z_score": None, "post_count": 0}
-    headers = {"User-Agent": "MarketWatcher/1.0 chutulu@gmail.com"}
+    headers = {"User-Agent": _USER_AGENT}
     weighted = 0.0
     total_w  = 0.0
     total_p  = 0
@@ -2888,7 +2994,7 @@ def get_tsa_throughput_wow_pct() -> Optional[float]:
         r = _session.get(
             "https://www.tsa.gov/travel/passenger-volumes",
             timeout=HTTP_TIMEOUT,
-            headers={"User-Agent": "MarketWatcher/1.0 research chutulu@gmail.com"},
+            headers={"User-Agent": _USER_AGENT},
         )
         if r.status_code != 200:
             return None
@@ -2920,7 +3026,7 @@ def get_tsa_throughput_wow_pct() -> Optional[float]:
 def get_github_gme_commits() -> Optional[int]:
     """Count public GitHub commits across GameStop org repos in last 30 days."""
     since   = (_today() - dt.timedelta(days=30)).strftime("%Y-%m-%dT00:00:00Z")
-    headers = {"User-Agent": "MarketWatcher/1.0 chutulu@gmail.com",
+    headers = {"User-Agent": _USER_AGENT,
                "Accept": "application/vnd.github+json"}
     for org in ("GameStop", "gamestop-corp", "gamestop"):
         try:
@@ -2943,7 +3049,7 @@ def get_github_gme_commits() -> Optional[int]:
         except Exception as exc:
             _log_fetch_error(f"GitHub:GME_commits/{org}", exc)
             continue
-    return 0   # org not found
+    return None   # org not found
 
 
 
@@ -2957,7 +3063,7 @@ def get_gme_ftd() -> Dict[str, Any]:
     import zipfile, io
 
     today   = _today()
-    headers = {"User-Agent": "MarketWatcher/1.0 chutulu@gmail.com"}
+    headers = {"User-Agent": _USER_AGENT}
 
     # Candidate (year, month, half) tuples, newest first — look back ~2 months
     candidates: List[Tuple[int, int, str]] = []
@@ -3045,10 +3151,12 @@ def get_bank_stress_proxy() -> Dict[str, Optional[float]]:
         _log_fetch_error("Yahoo:XLF_IV_RV", exc)
     try:
         # FRED DPSACBW027SBOG: commercial bank deposits (weekly, SA, billions)
-        dep_cur  = get_fred_value("DPSACBW027SBOG", lookback_days=14)
-        dep_prev = get_fred_value("DPSACBW027SBOG", lookback_days=21)
-        if dep_cur is not None and dep_prev is not None and dep_prev != 0:
-            result["deposit_wow_pct"] = (dep_cur / dep_prev - 1.0) * 100
+        # Fetch 60-day window to get at least 2 distinct weekly prints
+        if fred:
+            dep_series = fred.get_series("DPSACBW027SBOG", observation_start=recent_days(60))
+            dep_cur, dep_prev = last_two_values(dep_series)
+            if dep_cur is not None and dep_prev is not None and dep_prev != 0:
+                result["deposit_wow_pct"] = (dep_cur / dep_prev - 1.0) * 100
     except Exception as exc:
         _log_fetch_error("FRED:DPSACBW027SBOG", exc)
     return result
@@ -3130,7 +3238,8 @@ def get_financial_news_sentiment() -> Dict[str, Any]:
 
     for url in _NEWS_RSS_FEEDS:
         try:
-            feed = feedparser.parse(url)
+            r = _session.get(url, timeout=HTTP_TIMEOUT)
+            feed = feedparser.parse(r.text)
             for entry in feed.entries[:15]:
                 text = entry.get("title", "") + " " + entry.get("summary", "")[:200]
                 text = text.strip()

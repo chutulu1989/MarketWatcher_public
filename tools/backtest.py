@@ -42,15 +42,28 @@ def load_observations(since: str | None = None) -> list[dict]:
     """Return all observations joined with run_date and metric_name."""
     con = sqlite3.connect(DB_PATH)
     con.row_factory = sqlite3.Row
-    where = f"WHERE r.run_date >= '{since}'" if since else ""
-    rows = con.execute(f"""
-        SELECT r.run_date, m.name AS metric, o.signal, o.value_num
-        FROM observations o
-        JOIN runs r    ON o.run_id    = r.run_id
-        JOIN metrics m ON o.metric_id = m.metric_id
-        {where}
-        ORDER BY r.run_date
-    """).fetchall()
+    if since:
+        rows = con.execute(
+            """
+            SELECT r.run_date, m.name AS metric, o.signal, o.value_num
+            FROM observations o
+            JOIN runs r    ON o.run_id    = r.run_id
+            JOIN metrics m ON o.metric_id = m.metric_id
+            WHERE r.run_date >= ?
+            ORDER BY r.run_date
+            """,
+            (since,),
+        ).fetchall()
+    else:
+        rows = con.execute(
+            """
+            SELECT r.run_date, m.name AS metric, o.signal, o.value_num
+            FROM observations o
+            JOIN runs r    ON o.run_id    = r.run_id
+            JOIN metrics m ON o.metric_id = m.metric_id
+            ORDER BY r.run_date
+            """,
+        ).fetchall()
     con.close()
     return [dict(r) for r in rows]
 
@@ -334,6 +347,10 @@ def main() -> None:
         print(f"  StdDev: {stdev(composites):.1f}")
 
     # ── Save report ───────────────────────────────────────────────────────────
+    # Hoist distribution vars so the JSON block can always reference them safely.
+    composites_sorted = sorted(composites)
+    n = len(composites_sorted)
+
     report_dir = ROOT / "reports"
     report_dir.mkdir(exist_ok=True)
     datestamp  = dt.date.today().strftime("%Y%m%d")

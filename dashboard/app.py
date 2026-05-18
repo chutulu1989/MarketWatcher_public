@@ -16,6 +16,8 @@ from datetime import datetime, timezone
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+from dotenv import load_dotenv
+load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env"))
 
 try:
     from dashboard import gme_warroom as _gwr
@@ -28,7 +30,7 @@ st.set_page_config(
     page_title="MKT-STRESS-MON",
     page_icon="⬡",
     layout="wide",
-    initial_sidebar_state="auto",
+    initial_sidebar_state="expanded",
 )
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
@@ -36,6 +38,17 @@ st.set_page_config(
 _APP_ROOT        = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _OSINT_CFG_PATH  = os.path.join(_APP_ROOT, "osint_config.json")
 _GT_CACHE_PATH   = os.path.join(_APP_ROOT, "data", "google_trends_cache.json")
+_USER_AGENT      = os.getenv("APP_USER_AGENT", "MarketWatcher/1.0 research@example.com")
+
+# Ensure project root is importable (db.py, scorers.py, fetchers.py live there)
+if _APP_ROOT not in sys.path:
+    sys.path.insert(0, _APP_ROOT)
+
+try:
+    from db import _scrub_secrets as _scrub_secrets_db
+except Exception:
+    def _scrub_secrets_db(msg: str) -> str:  # type: ignore[misc]
+        return msg
 
 _OSINT_CFG_DEFAULT = {
     "google_trends": {
@@ -122,14 +135,13 @@ CATEGORIES = {
         "VIX curve (M1 vs M2)", "VVIX (vol-of-VIX)", "SKEW (tail risk)",
         "MOVE (Treasury volatility)", "VIX front-end (VIX9D/VIX1D)",
         "MOVE/VIX ratio", "Vol risk premium (VIX/RV)",
-        "SPX skew slope", "SPY put/call ratio",
-        "CNN Fear & Greed",
+        "SPX skew slope",
     ],
     "RATES / YIELD CURVE": [
         "2s10s yield curve", "3m10y yield curve", "10Y TIPS real yield",
         "10Y breakeven inflation", "30Y Mortgage–10Y spread",
-        "TLT & UST10y intraday", "SOFR policy slope",
-        "CME FedWatch implied cuts", "FRA-OIS proxy (SOFR90-EFFR)",
+        "TLT & UST10y intraday", "Rate expectations (SOFR/FedWatch)",
+        "FRA-OIS proxy (SOFR90-EFFR)",
         "Cuts priced in (3M)",
     ],
     "CREDIT / SPREADS": [
@@ -176,13 +188,8 @@ CATEGORIES = {
     "ADVANCED": [
         "EMB–LQD 1M return spread",
         "CIP deviation (USD/JPY)",
-        "Dealer gamma (GEX)",
         "Initial jobless claims",
-        "FOMC tone (hawk/dove NLP)",
         "Power grid demand YoY (EIA)",
-        "Crypto Fear & Greed",
-        "DeFiLlama TVL WoW%",
-        "BTC mempool fee rate",
     ],
     "OSINT / ALT DATA": [
         "Financial news sentiment (RSS)",
@@ -196,18 +203,9 @@ CATEGORIES = {
         "Zillow rent vs CPI shelter lead",
         "SEC going concern filings (30d)",
         "FINRA short ratio (S&P basket)",
-        "Reddit fin sentiment (WSB/Stonk)",
-        "AIS vessel traffic (Malacca/LA)",
-        "Real-time CPI basket",
-        "Men's Underwear Index (HBI)",
-        "Steam concurrent players",
-        "Bee colony loss (USDA NASS)",
-        "Wiki stress article views WoW%",
-        "Wiki GME views WoW%",
         "GME FTD daily",
     ],
     "INSIDER / FLOW": [
-        "Congressional trading clusters",
         "Form 4 insider clusters",
         "RC/DFV/Burry tweet watch",
         "StockTwits GME bullish%",
@@ -218,7 +216,6 @@ CATEGORIES = {
 # ── Permanent data-gap stubs (always N/A — no free public source) ─────────────
 KNOWN_STUBS: set = {
     "FINRA ATS dark pool share",
-    "Primary dealer net UST",
 }
 
 # ── Category weights for factor-weighted composite score ──────────────────────
@@ -458,7 +455,8 @@ html, body, .stApp {{ background:{OB['bg_app']} !important; }}
 }}
 
 #MainMenu, footer, header, .stDeployButton,
-[data-testid="stToolbar"] {{ display:none !important; }}
+[data-testid="stToolbar"],
+[data-testid="stDecoration"] {{ display:none !important; }}
 
 /* Inputs */
 .stSelectbox > div > div,
@@ -535,6 +533,16 @@ html, body, .stApp {{ background:{OB['bg_app']} !important; }}
 [data-testid="stSidebar"] > div:first-child {{
   padding-top:0 !important;
 }}
+
+/* Sidebar collapse button inside sidebar — hide it so the panel can't be lost */
+[data-testid="stSidebarCollapseButton"] {{ display:none !important; }}
+
+/* Force sidebar visible even if session state has it collapsed */
+[data-testid="stSidebar"][aria-expanded="false"] {{
+  transform:translateX(0) !important;
+  min-width:244px !important;
+  visibility:visible !important;
+}}
 [data-testid="stSidebar"] .stRadio > div {{
   gap:0;
 }}
@@ -560,6 +568,33 @@ html, body, .stApp {{ background:{OB['bg_app']} !important; }}
 
 
 # ── Boot sequence ─────────────────────────────────────────────────────────────
+def _run_pytest_module(test_file: str) -> tuple[int, int, float]:
+    """Run a single pytest file. Returns (passed, failed, elapsed_sec)."""
+    import subprocess as _sp
+    t0 = time.monotonic()
+    try:
+        r = _sp.run(
+            [sys.executable, "-m", "pytest", test_file, "--tb=no"],
+            capture_output=True, text=True, cwd=_APP_ROOT, timeout=30,
+        )
+        out = r.stdout + r.stderr
+    except Exception as exc:
+        return 0, 1, time.monotonic() - t0
+    elapsed = time.monotonic() - t0
+    passed = failed = 0
+    for line in out.splitlines():
+        m = re.search(r"(\d+) passed", line)
+        if m:
+            passed = int(m.group(1))
+        m = re.search(r"(\d+) failed", line)
+        if m:
+            failed = int(m.group(1))
+        m = re.search(r"(\d+) error", line)
+        if m:
+            failed += int(m.group(1))
+    return passed, failed, elapsed
+
+
 def render_boot_sequence() -> None:
     """Military terminal self-diagnosis on first open of the day. No-op if already run."""
     today = dt.date.today().isoformat()
@@ -568,6 +603,7 @@ def render_boot_sequence() -> None:
 
     db_path       = os.path.join(_APP_ROOT, "marketwatcher.db")
     last_run_path = os.path.join(_APP_ROOT, ".last_run.json")
+    tests_dir     = os.path.join(_APP_ROOT, "tests")
 
     db_ok = os.path.exists(db_path)
     api_keys = {k: bool(os.getenv(k, "")) for k in
@@ -577,19 +613,26 @@ def render_boot_sequence() -> None:
     metric_count = 0
     try:
         lrj = json.loads(open(last_run_path, encoding="utf-8").read())
-        run_str = lrj.get("date", "")
+        run_str = lrj.get("run_date", "")
         if run_str:
             last_run_age = (dt.date.today() - dt.date.fromisoformat(run_str)).days
-        metric_count = int(lrj.get("metrics_written", 0))
+        metric_count = int(lrj.get("metrics_total", 0))
     except Exception:
         pass
 
     data_ok = last_run_age is not None and last_run_age <= 1
 
-    SEP = "─" * 56
+    # ── Run actual pytest suite (blocking, before display loop) ───────────────
+    test_files = sorted(glob.glob(os.path.join(tests_dir, "test_*.py"))) if os.path.isdir(tests_dir) else []
+    test_results: list[tuple[str, int, int, float]] = []  # (filename, passed, failed, elapsed)
+    for tf in test_files:
+        passed, failed, elapsed = _run_pytest_module(tf)
+        test_results.append((os.path.basename(tf), passed, failed, elapsed))
+
+    SEP = "─" * 60
 
     # (label, detail, level)  level: "ok" | "warn" | "fail"
-    checks = [
+    checks: list[tuple[str, str, str]] = [
         ("KERNEL INIT",       "OPENBRIDGE v2.1 LOADED",                           "ok"),
         ("SQLITE DATABASE",   "ONLINE" if db_ok else "NOT FOUND — run market_dashboard.py first",
                               "ok" if db_ok else "fail"),
@@ -605,13 +648,40 @@ def render_boot_sequence() -> None:
                               "ok" if data_ok else ("warn" if last_run_age is not None else "fail")),
         ("METRICS LOADED",    f"{metric_count} OBSERVATIONS" if metric_count else "UNKNOWN",
                               "ok" if metric_count >= 40 else ("warn" if metric_count > 0 else "fail")),
-        ("THREAT ENGINE",     "READY — FACTOR-WEIGHTED COMPOSITE ACTIVE",          "ok"),
     ]
+
+    # Inject test module results
+    if test_results:
+        checks.append(("──── TEST SUITE ────", "", "_sep"))
+    for name, passed, failed, elapsed in test_results:
+        if failed == 0 and passed > 0:
+            level  = "ok"
+            detail = f"{passed} PASSED  ({elapsed:.2f}s)"
+        elif failed > 0:
+            level  = "fail"
+            detail = f"{failed} FAILED  {passed} passed  ({elapsed:.2f}s)"
+        else:
+            level  = "warn"
+            detail = f"NO TESTS COLLECTED  ({elapsed:.2f}s)"
+        checks.append((f"  {name}", detail, level))
+
+    total_p = sum(r[1] for r in test_results)
+    total_f = sum(r[2] for r in test_results)
+    if test_results:
+        suite_status = "ok" if total_f == 0 else "fail"
+        checks.append(("  SUITE TOTAL",
+                        f"{total_p} PASSED  {total_f} FAILED" if total_f else f"{total_p} PASSED  ALL GREEN",
+                        suite_status))
+
+    checks.append(("THREAT ENGINE",
+                   "READY — FACTOR-WEIGHTED COMPOSITE ACTIVE" if total_f == 0 else "DEGRADED — FIX FAILING TESTS",
+                   "ok" if total_f == 0 else "warn"))
 
     STATUS = {
         "ok":   ("[  OK  ]",  OB["green"]),
         "warn": ("[ WARN ]",  OB["amber"]),
         "fail": ("[FAILED]",  OB["red"]),
+        "_sep": ("",          OB["text_dim"]),
     }
 
     panel  = st.empty()
@@ -625,7 +695,7 @@ def render_boot_sequence() -> None:
         panel.markdown(f"""
 <div style="background:{OB['bg_app']};min-height:100vh;display:flex;flex-direction:column;
             justify-content:center;align-items:center;padding:40px 20px;">
-  <div style="width:min(820px,96vw);">
+  <div style="width:min(860px,96vw);">
     <div style="font-family:'Share Tech Mono','Roboto Mono',monospace;font-size:10px;
                 color:{ph};letter-spacing:.25em;margin-bottom:18px;text-align:center;">
       ⬡ MARKETWATCHER · THREAT ASSESSMENT SYSTEM · STARTUP DIAGNOSTIC
@@ -650,14 +720,18 @@ def render_boot_sequence() -> None:
     time.sleep(0.35)
 
     for label, detail, level in checks:
-        tag, col = STATUS[level]
-        rows.append(
-            f'<span style="color:{col};font-weight:700;">{tag}</span>'
-            f'<span style="color:{lbl};">&nbsp;{label:<22}</span>'
-            f'<span style="color:{col};">{detail}</span>'
-        )
+        if level == "_sep":
+            rows.append(f'<span style="color:{dim};">{SEP}</span>')
+            rows.append(f'<span style="color:{dim};">&nbsp;&nbsp;{label}</span>')
+        else:
+            tag, col = STATUS[level]
+            rows.append(
+                f'<span style="color:{col};font-weight:700;">{tag}</span>'
+                f'<span style="color:{lbl};">&nbsp;{label:<26}</span>'
+                f'<span style="color:{col};">{detail}</span>'
+            )
         _draw(rows)
-        time.sleep(0.20)
+        time.sleep(0.18)
 
     rows.append(f'<span style="color:{dim};">{SEP}</span>')
     rows.append(f'<span style="color:{ph};">ALL CHECKS COMPLETE — LOADING DASHBOARD</span>')
@@ -677,6 +751,7 @@ def render_boot_sequence() -> None:
 
 # ── Sidebar navigation ─────────────────────────────────────────────────────────
 _NAV_SECTIONS = [
+    "DASHBOARD",
     "SIGNAL HISTORY",
     "TIME SERIES",
     "ANALYTICS",
@@ -690,6 +765,8 @@ _NAV_SECTIONS = [
 
 def _render_sidebar(composite: str, w_score: int, counts: dict, latest_date) -> str:
     """Render sidebar threat panel + navigation. Returns selected section name."""
+    # Force Streamlit's internal sidebar state to expanded every run
+    st.session_state["sidebar_state"] = "expanded"
     cc  = SIG_COLOR.get(composite, OB["na"])
     ts  = str(latest_date) if latest_date else "—"
     red_n   = counts.get("RED",   0)
@@ -815,17 +892,19 @@ def load_data():
     db_path = os.path.join(_APP_ROOT, "marketwatcher.db")
     if os.path.exists(db_path):
         try:
-            con = sqlite3.connect(db_path)
-            df = pd.read_sql_query("""
-                SELECT r.run_date AS Date, m.name AS Metric,
-                       o.signal AS Signal, o.details AS Details,
-                       o.is_stale AS IsStale, o.created_at AS FetchedAt
-                FROM observations o
-                JOIN runs r ON r.run_id = o.run_id
-                JOIN metrics m ON m.metric_id = o.metric_id
-                ORDER BY r.run_date, m.name
-            """, con)
-            con.close()
+            con = sqlite3.connect(db_path, timeout=10)
+            try:
+                df = pd.read_sql_query("""
+                    SELECT r.run_date AS Date, m.name AS Metric,
+                           o.signal AS Signal, o.details AS Details,
+                           o.is_stale AS IsStale, o.created_at AS FetchedAt
+                    FROM observations o
+                    JOIN runs r ON r.run_id = o.run_id
+                    JOIN metrics m ON m.metric_id = o.metric_id
+                    ORDER BY r.run_date, m.name
+                """, con)
+            finally:
+                con.close()
             df["Date"] = pd.to_datetime(df["Date"]).dt.date
             if not df.empty:
                 frames = {d: grp.reset_index(drop=True) for d, grp in df.groupby("Date")}
@@ -1123,7 +1202,8 @@ def render_refresh_bar(latest_date) -> None:
                 st.cache_data.clear()
                 st.rerun()
             else:
-                err = (result.stderr or result.stdout or "unknown error")[:600]
+                raw = result.stderr or result.stdout or "unknown error"
+                err = re.sub(r"[^\x20-\x7E\n]", "", _scrub_secrets_db(raw))[:400]
                 st.error(f"SCAN FAILED\n{err}")
     with col2:
         age = ""
@@ -2679,7 +2759,7 @@ def _run_bingo_auto_checks() -> dict:
             "https://efts.sec.gov/LATEST/search-index",
             params={"q": '"GameStop" "Scion"', "forms": "13F-HR", "dateRange": "custom",
                     "startdt": "2024-01-01", "enddt": str(datetime.today().date())},
-            headers={"User-Agent": "MarketWatcher/1.0 chutulu@gmail.com"},
+            headers={"User-Agent": _USER_AGENT},
             timeout=12,
         )
         hits = r.json().get("hits", {}).get("hits", []) if r.status_code == 200 else []
@@ -2695,7 +2775,7 @@ def _run_bingo_auto_checks() -> dict:
             "https://efts.sec.gov/LATEST/search-index",
             params={"q": '"GameStop"', "forms": "SC 13G,SC 13D", "dateRange": "custom",
                     "startdt": "2024-01-01", "enddt": str(datetime.today().date())},
-            headers={"User-Agent": "MarketWatcher/1.0 chutulu@gmail.com"},
+            headers={"User-Agent": _USER_AGENT},
             timeout=12,
         )
         hits = r.json().get("hits", {}).get("hits", []) if r.status_code == 200 else []
@@ -2714,7 +2794,7 @@ def _run_bingo_auto_checks() -> dict:
                     "forms": "8-K", "dateRange": "custom",
                     "startdt": "2024-01-01", "enddt": str(datetime.today().date()),
                     "entity": "GameStop"},
-            headers={"User-Agent": "MarketWatcher/1.0 chutulu@gmail.com"},
+            headers={"User-Agent": _USER_AGENT},
             timeout=12,
         )
         hits = r.json().get("hits", {}).get("hits", []) if r.status_code == 200 else []
@@ -2732,7 +2812,7 @@ def _run_bingo_auto_checks() -> dict:
                     "forms": "8-K", "entity": "GameStop",
                     "dateRange": "custom",
                     "startdt": "2024-01-01", "enddt": str(datetime.today().date())},
-            headers={"User-Agent": "MarketWatcher/1.0 chutulu@gmail.com"},
+            headers={"User-Agent": _USER_AGENT},
             timeout=12,
         )
         hits = r.json().get("hits", {}).get("hits", []) if r.status_code == 200 else []
@@ -2750,7 +2830,7 @@ def _run_bingo_auto_checks() -> dict:
                     "forms": "8-K", "entity": "GameStop",
                     "dateRange": "custom",
                     "startdt": "2024-01-01", "enddt": str(datetime.today().date())},
-            headers={"User-Agent": "MarketWatcher/1.0 chutulu@gmail.com"},
+            headers={"User-Agent": _USER_AGENT},
             timeout=12,
         )
         hits = r.json().get("hits", {}).get("hits", []) if r.status_code == 200 else []
@@ -2765,7 +2845,7 @@ def _run_bingo_auto_checks() -> dict:
         r = __import__("requests").get(
             "https://efts.sec.gov/LATEST/search-index",
             params={"q": '"Ryan Cohen" OR "RC Capital"', "forms": "ADV"},
-            headers={"User-Agent": "MarketWatcher/1.0 chutulu@gmail.com"},
+            headers={"User-Agent": _USER_AGENT},
             timeout=12,
         )
         hits = r.json().get("hits", {}).get("hits", []) if r.status_code == 200 else []
@@ -2783,7 +2863,7 @@ def _run_bingo_auto_checks() -> dict:
                     "forms": "8-K", "entity": "GameStop",
                     "dateRange": "custom",
                     "startdt": "2025-01-01", "enddt": str(datetime.today().date())},
-            headers={"User-Agent": "MarketWatcher/1.0 chutulu@gmail.com"},
+            headers={"User-Agent": _USER_AGENT},
             timeout=12,
         )
         hits = r.json().get("hits", {}).get("hits", []) if r.status_code == 200 else []
@@ -2891,7 +2971,7 @@ def _run_bingo_auto_checks() -> dict:
                     "forms": "10-Q,10-K", "entity": "GameStop",
                     "dateRange": "custom",
                     "startdt": "2025-01-01", "enddt": str(datetime.today().date())},
-            headers={"User-Agent": "MarketWatcher/1.0 chutulu@gmail.com"},
+            headers={"User-Agent": _USER_AGENT},
             timeout=12,
         )
         hits = r.json().get("hits", {}).get("hits", []) if r.status_code == 200 else []
@@ -3076,6 +3156,10 @@ def _wr_category_panel(title: str, score: int, signals: dict) -> None:
   </div>
   {''.join(_wr_signal_row(m, s) for m, s in signals.items())}
 </div>"""), unsafe_allow_html=True)
+
+
+def _render_bingo_subtab() -> None:
+    st.info("Bingo card data unavailable — War Room fetch failed or module missing.")
 
 
 def render_gameshire_warroom() -> None:
@@ -3816,6 +3900,15 @@ def render_osint_config() -> None:
 </div>"""), unsafe_allow_html=True)
 
 
+# ── Dashboard tab (default overview) ─────────────────────────────────────────
+def _render_dashboard_tab(latest_df, deltas, streaks) -> None:
+    """Renders the full signal grid, GME panel, and movers — DASHBOARD tab only."""
+    render_category_grid(latest_df, deltas, streaks)
+    render_gme_panel()
+    render_movers(deltas, latest_df)
+    st.markdown(hr(), unsafe_allow_html=True)
+
+
 # ── Main ──────────────────────────────────────────────────────────────────────
 def main() -> None:
     inject_css()
@@ -3847,7 +3940,7 @@ def main() -> None:
     # Sidebar nav — sets active section, renders threat panel
     active = _render_sidebar(composite, w_score, counts, latest_date)
 
-    # Main content area
+    # ── Persistent header (all tabs) ──────────────────────────────────────────
     render_topbar(latest_date)
     render_ticker(latest_df)
     render_header(latest_date, counts, composite, w_score)
@@ -3857,13 +3950,10 @@ def main() -> None:
         _render_systemic_alert(systemic_alert)
     render_refresh_bar(latest_date)
     st.markdown(hr(), unsafe_allow_html=True)
-    render_category_grid(latest_df, deltas, streaks)
-    render_gme_panel()
-    render_movers(deltas, latest_df)
-    st.markdown(hr(), unsafe_allow_html=True)
 
-    # Dispatch to selected section
+    # ── Tab-dispatched content ─────────────────────────────────────────────────
     _NAV_DISPATCH = {
+        "DASHBOARD":          lambda: _render_dashboard_tab(latest_df, deltas, streaks),
         "SIGNAL HISTORY":     lambda: render_signal_history(all_df),
         "TIME SERIES":        lambda: render_timeseries(all_df),
         "ANALYTICS":          lambda: render_analytics(all_df, latest_df),
@@ -3873,7 +3963,8 @@ def main() -> None:
         "GAMESHIRE WAR ROOM": lambda: render_gameshire_warroom(),
         "OSINT CONFIG":       lambda: render_osint_config(),
     }
-    _NAV_DISPATCH.get(active or "SIGNAL HISTORY", lambda: None)()
+    _NAV_DISPATCH.get(active or "DASHBOARD", lambda: None)()
 
 
-main()
+if __name__ == "__main__":
+    main()

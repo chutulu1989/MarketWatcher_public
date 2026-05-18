@@ -19,7 +19,7 @@ __all__ = [
     "score_sofr90_ois_proxy", "score_equity_breadth", "score_jgb_velocity",
     "score_nikkei", "score_eurjpy_carry", "score_spy_pcr",
     "score_primary_dealer_net", "score_tga_daily", "score_sofr_slope",
-    "score_fedwatch", "score_cot", "score_auction", "score_credit_cliff",
+    "score_fedwatch", "score_rate_expectations", "score_cot", "score_auction", "score_credit_cliff",
     "score_ofr_fsi", "score_anfci", "score_initial_claims",
     "score_vol_risk_premium", "score_skew_slope", "score_cip_proxy",
     "score_wti", "score_copper_gold", "score_euro_hy", "score_emb_lqd",
@@ -82,7 +82,7 @@ def score_rrp(rrp_total: Optional[float], counterparties: Optional[float]) -> Si
     if rrp_total is None:
         return Signal("N/A", "RRP unavailable")
     cnt_txt = "n/a" if counterparties is None else f"{int(counterparties)}"
-    if rrp_total < 25e9 and (counterparties is not None and counterparties <= 10):
+    if rrp_total < 25e9:
         return Signal("RED",   f"RRP {fmt_usd(rrp_total)} & low counterparties ({cnt_txt})")
     if rrp_total < 75e9 and (counterparties is not None and counterparties <= 15):
         return Signal("AMBER", f"RRP {fmt_usd(rrp_total)}, counterparties {cnt_txt}")
@@ -159,13 +159,15 @@ def score_vix_curve(m1: Optional[float], m2: Optional[float], fallback=False) ->
     suffix = " [fallback spot/3M]" if fallback else ""
     if m1 > m2:
         return Signal("RED",   f"Curve inverted (M1 {m1:.2f} > M2 {m2:.2f}){suffix}")
+    if m1 > m2 * 0.95:
+        return Signal("AMBER", f"Near-flat curve (M1 {m1:.2f} ≈ M2 {m2:.2f}){suffix}")
     return     Signal("GREEN", f"Contango (M1 {m1:.2f} < M2 {m2:.2f}){suffix}")
 
 def score_fed_sec_lending(val: Optional[float], recent_ma: Optional[float]) -> Signal:
     if val is None:
         return Signal("N/A", "Securities lending unavailable")
     if recent_ma is None:
-        return Signal("AMBER", f"SOMA lending {fmt_usd(val)} (baseline unknown)")
+        return Signal("N/A", f"SOMA lending {fmt_usd(val)} (baseline unavailable)")
     if val > 1.25 * recent_ma:
         return Signal("AMBER", f"SOMA lending {fmt_usd(val)} (>125% of 30d MA {fmt_usd(recent_ma)})")
     return     Signal("GREEN", f"{fmt_usd(val)} (~30d MA {fmt_usd(recent_ma)})")
@@ -173,9 +175,9 @@ def score_fed_sec_lending(val: Optional[float], recent_ma: Optional[float]) -> S
 def score_hy_oas(oas_pct: Optional[float]) -> Signal:
     if oas_pct is None:
         return Signal("N/A", "HY OAS unavailable")
-    if oas_pct >= 6.0:
+    if oas_pct >= 4.5:
         return Signal("RED",   f"{oas_pct:.2f}%")
-    if oas_pct >= 5.0:
+    if oas_pct >= 3.5:
         return Signal("AMBER", f"{oas_pct:.2f}%")
     return     Signal("GREEN", f"{oas_pct:.2f}%")
 
@@ -586,6 +588,27 @@ def score_fedwatch(net_bps: Optional[float]) -> Signal:
     if net_bps < -25:
         return Signal("AMBER", desc)
     return Signal("GREEN", desc)
+
+
+def score_rate_expectations(
+    sofr_slope_bps: Optional[float],
+    fedwatch_net_bps: Optional[float],
+) -> Signal:
+    """Worst-of SOFR policy slope and CME FedWatch implied cuts.
+    Combines two independent market reads on the same concept (cuts priced in)
+    — if either source is stressed the combined view is stressed."""
+    s_slope   = score_sofr_slope(sofr_slope_bps)
+    s_fedwatch = score_fedwatch(fedwatch_net_bps)
+    worst = max_level(s_slope.level, s_fedwatch.level)
+    # Build a unified detail string from whichever inputs are available
+    parts = []
+    if sofr_slope_bps is not None:
+        parts.append(f"SOFR slope {sofr_slope_bps:+.1f} bps")
+    if fedwatch_net_bps is not None:
+        parts.append(f"FedWatch {fedwatch_net_bps:+.0f} bps")
+    detail = " | ".join(parts) if parts else "rate expectations unavailable"
+    return Signal(worst, detail)
+
 
 _COT_META = {
     # key: (label, stress_direction, stress_note, counter_note)

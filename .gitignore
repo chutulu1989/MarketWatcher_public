@@ -25,6 +25,9 @@ tools/generated_fetchers.py
 data/google_trends_cache.json
 data/zillow_cache.csv
 
+# OSINT config (may contain personal search terms)
+osint_config.json
+
 # Runtime state (lock file + structured run log heartbeat)
 .run.lock
 .last_run.json

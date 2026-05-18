@@ -9,6 +9,7 @@ Usage:
     py sec_scraper.py --ticker GME  # future: specify ticker (GME default)
 """
 
+import os
 import sys
 import sqlite3
 import datetime as dt
@@ -24,10 +25,16 @@ try:
 except ImportError:
     sys.exit("requests not installed — run: pip install requests")
 
+try:
+    from dotenv import load_dotenv
+    load_dotenv(Path(__file__).parent / ".env")
+except ImportError:
+    pass
+
 # ─── Config ──────────────────────────────────────────────────────────────────
 DB_PATH     = Path(__file__).parent / "marketwatcher.db"
 EDGAR_API   = "https://data.sec.gov"
-USER_AGENT  = "MarketWatcher/1.0 chutulu@gmail.com"   # SEC requires this
+USER_AGENT  = os.getenv("APP_USER_AGENT", "MarketWatcher/1.0 research@example.com")   # SEC requires real contact
 REQUEST_DELAY = 0.5          # seconds between API calls (SEC allows ≤10/sec)
 MAX_FILINGS   = 20           # most recent N 10-K + 10-Q combined
 

@@ -22,6 +22,7 @@ from db import (
     extract_first_number,
     db_save_observation, db_finalize, _log_fetch_error, _log_fetch_ok,
 )
+import fetchers           # module ref — needed for _stale_metrics access
 from fetchers import *   # all get_* functions + impure scorers + infrastructure
 from scorers import *    # all pure score_* functions
 
@@ -31,7 +32,6 @@ METRIC_META: Dict[str, Tuple[str, str]] = {
     "SOFR – EFFR spread":            ("FRED",          "bps"),
     "Standing Repo Facility usage":  ("NYFed",         "USD"),
     "Fed securities lending":        ("NYFed",         "USD"),
-    "Primary dealer volumes":        ("NYFed",         "USD"),
     "VIX curve (M1 vs M2)":         ("Yahoo",         "index"),
     "TLT & UST10y intraday":         ("Yahoo",         "mixed"),
     "HY OAS":                        ("FRED",          "%"),
@@ -83,12 +83,10 @@ METRIC_META: Dict[str, Tuple[str, str]] = {
     "EUR/JPY (broad yen signal)":    ("Yahoo",         "% change"),
     # Premium-data stubs
     "Cross-currency basis":          ("n/a",           "bps"),
-    "Dealer gamma (GEX)":            ("n/a",           "n/a"),
     # Phase 1
     "Primary dealer net UST":        ("NYFed",         "USD"),
     # Phase 2
-    "SOFR policy slope":             ("FRED",          "bps"),
-    "CME FedWatch implied cuts":     ("CME",           "bps"),
+    "Rate expectations (SOFR/FedWatch)": ("FRED+CME",   "bps"),
     # Phase 3 — COT
     "COT: 10Y Treasury spec net":    ("CFTC",          "contracts"),
     "COT: JPY spec net":             ("CFTC",          "contracts"),
@@ -138,10 +136,6 @@ METRIC_META: Dict[str, Tuple[str, str]] = {
     "SEC going concern filings (30d)": ("EDGAR",       "count"),
     # Phase A1 — Auction tail
     "Auction tail (2Y/10Y/30Y)":      ("Treasury",    "bps"),
-    # Phase A2 — Congressional trading
-    "Congressional trading clusters": ("Quiverquant", "count"),
-    # Phase A3 — FOMC NLP
-    "FOMC tone (hawk/dove NLP)":      ("Fed/VADER",   "score"),
     # Phase A4 — FINRA short volume
     "FINRA short ratio (S&P basket)": ("FINRA",       "%"),
     # Phase A5 — Form 4
@@ -150,28 +144,10 @@ METRIC_META: Dict[str, Tuple[str, str]] = {
     "RC/DFV/Burry tweet watch":       ("Nitter/RSS",  "posts/24h"),
     # Phase B2 — EIA grid
     "Power grid demand YoY (EIA)":    ("EIA",         "% YoY"),
-    # Phase B3 — Reddit sentiment
-    "Reddit fin sentiment (WSB/Stonk)":("Reddit",     "VADER"),
-    # Phase B4 — AIS
-    "AIS vessel traffic (Malacca/LA)": ("AISstream",  "vessels/30s"),
-    # Phase B5 — CPI basket
-    "Real-time CPI basket":           ("BLS+EIA",     "% YoY"),
-    # Phase C1 — Underwear index
-    "Men's Underwear Index (HBI)":    ("EDGAR/DB",    "% YoY"),
-    # Phase C2 — Steam
-    "Steam concurrent players":       ("Steam API",   "M players"),
-    # Phase C3 — Bee colony
-    "Bee colony loss (USDA NASS)":    ("USDA NASS",   "colonies"),
     # Phase D — OSINT expansion
     "KCFSI (Kansas City FSI)":        ("FRED",        "index"),
     "FDIC bank failures (90d)":       ("FDIC",        "count"),
-    "CNN Fear & Greed":               ("CNN",         "0-100"),
-    "Crypto Fear & Greed":            ("alt.me",      "0-100"),
-    "DeFiLlama TVL WoW%":            ("DeFiLlama",   "%"),
-    "BTC mempool fee rate":           ("mempool.space","sat/vB"),
     "StockTwits GME bullish%":        ("StockTwits",  "%"),
-    "Wiki stress article views WoW%": ("Wikimedia",   "%"),
-    "Wiki GME views WoW%":            ("Wikimedia",   "%"),
     "TSA throughput WoW%":            ("TSA",         "%"),
     "GitHub GME commits (30d)":       ("GitHub",      "count"),
     # Phase 3A-C — new analyst-grade metrics
@@ -190,14 +166,22 @@ METRIC_META: Dict[str, Tuple[str, str]] = {
 _LOCK_PATH = Path(os.path.dirname(os.path.abspath(__file__))) / ".run.lock"
 
 def _acquire_lock() -> bool:
-    if _LOCK_PATH.exists():
-        age = dt.datetime.now() - dt.datetime.fromtimestamp(_LOCK_PATH.stat().st_mtime)
-        if age.total_seconds() < 3600:
-            print(f"[WARN] Another run appears active (lock age {age.seconds}s). Aborting.")
+    try:
+        fd = os.open(str(_LOCK_PATH), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        with os.fdopen(fd, "w") as f:
+            f.write(str(os.getpid()))
+        return True
+    except FileExistsError:
+        try:
+            age = dt.datetime.now() - dt.datetime.fromtimestamp(_LOCK_PATH.stat().st_mtime)
+            if age.total_seconds() < 3600:
+                print(f"[WARN] Another run appears active (lock age {age.seconds}s). Aborting.")
+                return False
+            _LOCK_PATH.unlink(missing_ok=True)
+            return _acquire_lock()   # retry once after stale-lock removal
+        except Exception as exc:
+            print(f"[WARN] Lock check failed: {exc}")
             return False
-        _LOCK_PATH.unlink(missing_ok=True)
-    _LOCK_PATH.write_text(str(os.getpid()))
-    return True
 
 def _release_lock() -> None:
     _LOCK_PATH.unlink(missing_ok=True)
@@ -205,6 +189,7 @@ def _release_lock() -> None:
 # ---------- Main ----------
 def _run() -> None:
     _t0 = dt.datetime.now(dt.timezone.utc)
+    fetchers._stale_metrics.clear()   # reset per-run staleness tracking
     rows = []
 
     # RRP
@@ -391,8 +376,6 @@ def _run() -> None:
     # --- Premium-data stubs ---
     rows.append(["Cross-currency basis", "N/A",
                  "USD/JPY 3M & EUR/USD basis swaps — requires Bloomberg/Refinitiv"])
-    rows.append(["Dealer gamma (GEX)", "N/A",
-                 "SPX dealer gamma exposure — requires SpotGamma/Tier1Alpha/options analytics"])
 
     # === NEW PHASES ===
 
@@ -401,13 +384,9 @@ def _run() -> None:
     sig = score_tga_daily(tga_daily)
     rows.append(["TGA balance (daily)", sig.level, sig.detail])
 
-    # Phase 2: Implied policy path
-    sig = score_sofr_slope(get_sofr_policy_slope_bps())
-    rows.append(["SOFR policy slope", sig.level, sig.detail])
-
-    fw = get_cme_fedwatch_net_cuts()
-    sig = score_fedwatch(fw)
-    rows.append(["CME FedWatch implied cuts", sig.level, sig.detail])
+    # Phase 2: Implied policy path (SOFR curve + FedWatch futures combined)
+    sig = score_rate_expectations(get_sofr_policy_slope_bps(), get_cme_fedwatch_net_cuts())
+    rows.append(["Rate expectations (SOFR/FedWatch)", sig.level, sig.detail])
 
     # Phase 3: CFTC COT positioning
     cot = get_cot_positioning()
@@ -546,14 +525,6 @@ def _run() -> None:
     sig = score_auction_tail(get_auction_tail_bps())
     rows.append(["Auction tail (2Y/10Y/30Y)", sig.level, sig.detail])
 
-    # === Phase A2: Congressional trading ===
-    sig = score_congressional_trading(get_congressional_trading_clusters())
-    rows.append(["Congressional trading clusters", sig.level, sig.detail])
-
-    # === Phase A3: FOMC tone NLP ===
-    sig = score_fomc_tone(get_fomc_nlp_score())
-    rows.append(["FOMC tone (hawk/dove NLP)", sig.level, sig.detail])
-
     # === Phase A4: FINRA short volume ===
     sig = score_finra_short_ratio(get_finra_short_ratio())
     rows.append(["FINRA short ratio (S&P basket)", sig.level, sig.detail])
@@ -570,30 +541,6 @@ def _run() -> None:
     sig = score_grid_demand(get_eia_grid_demand())
     rows.append(["Power grid demand YoY (EIA)", sig.level, sig.detail])
 
-    # === Phase B3: Reddit sentiment ===
-    sig = score_reddit_sentiment(get_reddit_sentiment())
-    rows.append(["Reddit fin sentiment (WSB/Stonk)", sig.level, sig.detail])
-
-    # === Phase B4: AIS vessel traffic ===
-    sig = score_ais_traffic(get_ais_vessel_count())
-    rows.append(["AIS vessel traffic (Malacca/LA)", sig.level, sig.detail])
-
-    # === Phase B5: CPI basket proxy ===
-    sig = score_cpi_basket(get_cpi_basket_yoy())
-    rows.append(["Real-time CPI basket", sig.level, sig.detail])
-
-    # === Phase C1: Men's Underwear Index ===
-    sig = score_underwear_index(get_underwear_index())
-    rows.append(["Men's Underwear Index (HBI)", sig.level, sig.detail])
-
-    # === Phase C2: Steam players ===
-    sig = score_steam_players(get_steam_players())
-    rows.append(["Steam concurrent players", sig.level, sig.detail])
-
-    # === Phase C3: Bee colony loss ===
-    sig = score_bee_colony(get_bee_colony_loss())
-    rows.append(["Bee colony loss (USDA NASS)", sig.level, sig.detail])
-
     # === Phase D: OSINT expansion ===
     sig = score_kcfsi(get_kcfsi())
     rows.append(["KCFSI (Kansas City FSI)", sig.level, sig.detail])
@@ -601,26 +548,8 @@ def _run() -> None:
     sig = score_fdic_failures(get_fdic_failures_90d())
     rows.append(["FDIC bank failures (90d)", sig.level, sig.detail])
 
-    sig = score_cnn_fear_greed(get_cnn_fear_greed())
-    rows.append(["CNN Fear & Greed", sig.level, sig.detail])
-
-    sig = score_crypto_fear_greed(get_crypto_fear_greed())
-    rows.append(["Crypto Fear & Greed", sig.level, sig.detail])
-
-    sig = score_defi_tvl(get_defi_tvl_wow_pct())
-    rows.append(["DeFiLlama TVL WoW%", sig.level, sig.detail])
-
-    sig = score_mempool_fees(get_mempool_fee_rate())
-    rows.append(["BTC mempool fee rate", sig.level, sig.detail])
-
     sig = score_stocktwits_gme(get_stocktwits_gme_sentiment())
     rows.append(["StockTwits GME bullish%", sig.level, sig.detail])
-
-    sig = score_wiki_stress_views(get_wiki_stress_views_wow())
-    rows.append(["Wiki stress article views WoW%", sig.level, sig.detail])
-
-    sig = score_wiki_gme_views(get_wiki_gme_views_wow())
-    rows.append(["Wiki GME views WoW%", sig.level, sig.detail])
 
     sig = score_tsa_throughput(get_tsa_throughput_wow_pct())
     rows.append(["TSA throughput WoW%", sig.level, sig.detail])
@@ -667,6 +596,7 @@ def _run() -> None:
             db_save_observation(
                 con, run_id, r["Metric"], r["Signal"], r["Details"],
                 source=src, unit=unit,
+                is_stale=r["Metric"] in fetchers._stale_metrics,
             )
         db_finalize(con, run_id)
     except Exception:

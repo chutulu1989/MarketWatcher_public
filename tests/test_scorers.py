@@ -1,13 +1,13 @@
 """
-Tests for all pure scorer functions in market_dashboard.py.
+Tests for all pure scorer functions in scorers.py.
 
 Every scorer is a pure function (no network, no DB) — zero mocking needed.
 Pattern: RED boundary, AMBER boundary, GREEN case, N/A (None input) case.
 """
 import pytest
-from market_dashboard import (
-    Signal,
-    score_rrp,
+from db import Signal
+from scorers import (
+    score_rrp,  # noqa: F401 (all used in test functions below)
     score_move,
     score_nfci,
     score_stlfsi,
@@ -70,8 +70,8 @@ from market_dashboard import (
     score_cnn_fear_greed,
     score_crypto_fear_greed,
     score_bee_colony,
-    score_cushing,
 )
+from fetchers import score_cushing
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -242,13 +242,13 @@ class TestScoreVixCurve:
 # ── score_hy_oas ──────────────────────────────────────────────────────────────
 class TestScoreHyOas:
     def test_red(self):
-        assert _is_red(score_hy_oas(7.0))   # ≥6.0%
+        assert _is_red(score_hy_oas(5.0))   # ≥4.5%
 
     def test_amber(self):
-        assert _is_amber(score_hy_oas(5.5)) # ≥5.0%
+        assert _is_amber(score_hy_oas(4.0)) # ≥3.5%
 
     def test_green(self):
-        assert _is_green(score_hy_oas(3.5))
+        assert _is_green(score_hy_oas(3.0))
 
     def test_na(self):
         assert _is_na(score_hy_oas(None))

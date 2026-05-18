@@ -40,9 +40,17 @@ DB_PATH = ROOT / "marketwatcher.db"
 _today       = dt.date.today
 HTTP_TIMEOUT = 12
 
+import os as _os
+try:
+    from dotenv import load_dotenv as _load_dotenv
+    _load_dotenv(ROOT / ".env")
+except ImportError:
+    pass
+_USER_AGENT = _os.getenv("APP_USER_AGENT", "MarketWatcher/1.0 research@example.com")
+
 _session = requests.Session()
 _session.headers.update({
-    "User-Agent": "MarketWatcher/1.0 (research; chutulu@gmail.com)",
+    "User-Agent": _USER_AGENT,
     "Accept":     "application/json, text/plain, */*",
 })
 
