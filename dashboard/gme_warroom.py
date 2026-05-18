@@ -32,7 +32,7 @@ EBAY_TICKER = "EBAY"
 XRT_TICKER  = "XRT"
 CHWY_TICKER = "CHWY"
 
-ROOT    = Path(__file__).parent
+ROOT    = Path(__file__).parent.parent   # dashboard/gme_warroom.py → project root
 DB_PATH = ROOT / "marketwatcher.db"
 
 # Callable alias so every call-site gets today's date, not the import-time date.
