@@ -24,6 +24,7 @@ from db import (
     db_connect, db_init, db_get_or_create_run, db_get_metric_id,
     extract_first_number,
     db_save_observation, db_finalize, _log_fetch_error, _log_fetch_ok,
+    db_upsert_outcome,
 )
 import fetchers           # module ref — needed for _stale_metrics access
 from fetchers import *   # all get_* functions + impure scorers + infrastructure
@@ -642,6 +643,11 @@ def _run() -> dict:
                 value_num=_VALUE_NUMS.get(r["Metric"]),
             )
         db_finalize(con, run_id)
+        _nr = int((df["Signal"] == "RED").sum())
+        _na = int((df["Signal"] == "AMBER").sum())
+        _nt = len(df)
+        db_upsert_outcome(con, _today(),
+                          int((_nr * 100 + _na * 45) / max(_nt, 1)), _nr, _na)
     except Exception:
         con.rollback()
         raise
@@ -736,6 +742,63 @@ def _run() -> dict:
 
     return _run_meta
 
+def _tag_pending_outcomes() -> None:
+    """Fetch SPY 5-day forward return for any untagged signal_outcomes rows.
+
+    A row is eligible once its run_date is >= 6 calendar days ago (giving the
+    market 5 full trading sessions to play out). Uses yfinance; silently skips
+    on any error so a network failure never blocks the main scan.
+    """
+    try:
+        with db_connect() as con:
+            pending = [
+                r[0] for r in con.execute(
+                    "SELECT run_date FROM signal_outcomes "
+                    "WHERE outcome_tagged=0 AND run_date <= date('now','-6 days') "
+                    "ORDER BY run_date"
+                ).fetchall()
+            ]
+        if not pending:
+            return
+
+        import yfinance as yf
+        earliest = pending[0]
+        latest   = (dt.date.fromisoformat(pending[-1]) + dt.timedelta(days=15)).isoformat()
+        spy_raw  = yf.download("SPY", start=earliest, end=latest,
+                               auto_adjust=True, progress=False)
+        if not isinstance(spy_raw, pd.DataFrame) or spy_raw.empty:
+            return
+
+        closes: pd.Series = spy_raw["Close"].squeeze()  # type: ignore[union-attr,assignment]
+        _idx = [d.date() if hasattr(d, "date") else d
+                for d in pd.to_datetime(closes.index)]
+        trade_dates = sorted(_idx)
+
+        def _nth_close(from_str: str, n: int = 5):
+            after = [d for d in trade_dates if d >= dt.date.fromisoformat(from_str)]
+            if len(after) < n + 1:
+                return None, None
+            return float(closes[after[0]]), float(closes[after[n]])
+
+        with db_connect() as con:
+            tagged = 0
+            for run_date in pending:
+                p0, p5 = _nth_close(run_date)
+                if p0 is None or p5 is None or p0 == 0:
+                    continue
+                ret = round((p5 - p0) / p0 * 100, 4)
+                con.execute(
+                    "UPDATE signal_outcomes SET spy_5d_return=?, outcome_tagged=1 "
+                    "WHERE run_date=?",
+                    (ret, run_date),
+                )
+                tagged += 1
+        if tagged:
+            print(f"[outcome-tagger] Tagged {tagged} run(s) with SPY 5d returns.")
+    except Exception as exc:
+        print(f"[outcome-tagger] {exc}")
+
+
 def main() -> None:
     if not _acquire_lock():
         sys.exit(1)
@@ -744,6 +807,7 @@ def main() -> None:
             db_integrity_check(verbose=True)
         run_meta = _run()
         dispatch_alerts(run_meta, DB_PATH)
+        _tag_pending_outcomes()
     finally:
         _release_lock()
 

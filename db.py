@@ -168,6 +168,17 @@ CREATE TABLE IF NOT EXISTS source_reliability (
   last_ok_at   TIMESTAMP,
   last_fail_at TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS signal_outcomes (
+  run_date         DATE NOT NULL PRIMARY KEY,
+  composite_score  INTEGER NOT NULL DEFAULT 0,
+  n_red            INTEGER NOT NULL DEFAULT 0,
+  n_amber          INTEGER NOT NULL DEFAULT 0,
+  spy_5d_return    REAL,
+  outcome_tagged   INTEGER NOT NULL DEFAULT 0,
+  created_at       TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_outcomes_tagged ON signal_outcomes(outcome_tagged, run_date);
     """
     with db_connect() as con:
         con.executescript(schema)
@@ -280,3 +291,19 @@ def db_integrity_check(verbose: bool = False) -> bool:
     except Exception as exc:
         print(f"[db] Integrity check error: {exc}")
         return False
+
+
+def db_upsert_outcome(con: sqlite3.Connection, run_date: "dt.date",
+                      composite_score: int, n_red: int, n_amber: int) -> None:
+    """Insert or update the signal_outcomes row for run_date.
+    spy_5d_return and outcome_tagged are left untouched if the row already exists
+    and has been tagged — we only refresh the score/count fields.
+    """
+    con.execute("""
+        INSERT INTO signal_outcomes (run_date, composite_score, n_red, n_amber)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(run_date) DO UPDATE SET
+          composite_score = excluded.composite_score,
+          n_red           = excluded.n_red,
+          n_amber         = excluded.n_amber
+    """, (run_date.isoformat(), composite_score, n_red, n_amber))
