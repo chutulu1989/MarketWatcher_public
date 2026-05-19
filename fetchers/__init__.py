@@ -9,10 +9,17 @@ Submodule layout:
 """
 from __future__ import annotations
 
-# Shared state accessed directly by market_dashboard.py
+# Shared state accessed directly by market_dashboard.py and tests
 from ._config import ROOT, DATA_DIR, REPORT_DIR, DATESTAMP
 from ._config import _stale_metrics
+from ._config import _session          # exposed for test monkeypatching
+from ._config import _sign_cache, _verify_cache  # exposed for test access
 from ._config import load_osint_config, save_osint_config
+
+# Private helpers accessed by tests (underscore-prefix; not in __all__)
+from ._rates import _fetch_stooq_jgb10y          # noqa: F401
+from ._edgar import _edgar_gc_count              # noqa: F401
+from ._edgar import _GT_CACHE_TTL_HOURS          # noqa: F401
 
 # All public fetchers / scorers
 from ._rates import *   # noqa: F401,F403

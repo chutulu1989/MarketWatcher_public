@@ -24,8 +24,9 @@ from db import (
     recent_days, _safe_float, _z_score,
     db_connect, db_init, db_get_or_create_run, db_get_metric_id,
     extract_first_number,
-    db_save_observation, db_finalize, _log_fetch_error, _log_fetch_ok,
-    db_upsert_outcome,
+    db_save_metric_value, db_finalize,
+    _log_fetch_error, _log_fetch_ok,
+    db_upsert_outcome, MetricValue,
 )
 import fetchers           # module ref — needed for _stale_metrics access
 from fetchers import *   # all get_* functions + impure scorers + infrastructure
@@ -748,12 +749,16 @@ def _run() -> dict:
         run_id = db_get_or_create_run(con, _today())
         for _, r in df.iterrows():
             src, unit = METRIC_META.get(r["Metric"], (None, None))
-            db_save_observation(
-                con, run_id, r["Metric"], r["Signal"], r["Details"],
-                source=src, unit=unit,
+            mv = MetricValue(
+                name=r["Metric"],
+                signal=r["Signal"],
+                detail=r["Details"] or "",
+                source=src,
+                unit=unit,
                 is_stale=r["Metric"] in fetchers._stale_metrics or r["Metric"] in _stale_from_cadence,
                 value_num=_VALUE_NUMS.get(r["Metric"]),
             )
+            db_save_metric_value(con, run_id, mv)
         db_finalize(con, run_id)
         _nr = int((df["Signal"] == "RED").sum())
         _na = int((df["Signal"] == "AMBER").sum())

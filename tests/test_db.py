@@ -3,7 +3,7 @@ import datetime as dt
 import pytest
 
 import market_dashboard as md
-from market_dashboard import (
+from db import (
     db_connect,
     db_get_or_create_run,
     db_get_metric_id,

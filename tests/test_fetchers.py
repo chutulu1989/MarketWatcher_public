@@ -197,8 +197,8 @@ class TestGetZillowRentYoy:
 
     def test_normal_yoy_calculation(self, monkeypatch, tmp_path):
         url = self._write_csv(tmp_path, last_val=200.0, year_ago_val=180.0)
-        monkeypatch.setattr(fetchers, "_ZILLOW_CACHE", tmp_path / "nocache.csv")
-        monkeypatch.setattr(fetchers, "ZILLOW_ZORI_URL", url)
+        monkeypatch.setattr(fetchers._edgar, "_ZILLOW_CACHE", tmp_path / "nocache.csv")
+        monkeypatch.setattr(fetchers._edgar, "ZILLOW_ZORI_URL", url)
         val = fetchers.get_zillow_rent_yoy()
         assert val is not None
         expected = (200.0 / 180.0 - 1.0) * 100
@@ -211,14 +211,14 @@ class TestGetZillowRentYoy:
         df.to_csv(buf, index=False)
         csv_path = tmp_path / "zori.csv"
         csv_path.write_text(buf.getvalue(), encoding="utf-8")
-        monkeypatch.setattr(fetchers, "_ZILLOW_CACHE", tmp_path / "nocache.csv")
-        monkeypatch.setattr(fetchers, "ZILLOW_ZORI_URL", str(csv_path))
+        monkeypatch.setattr(fetchers._edgar, "_ZILLOW_CACHE", tmp_path / "nocache.csv")
+        monkeypatch.setattr(fetchers._edgar, "ZILLOW_ZORI_URL", str(csv_path))
         assert fetchers.get_zillow_rent_yoy() is None
 
     def test_too_few_months_returns_none(self, monkeypatch, tmp_path):
         url = self._write_csv(tmp_path, n_months=5)
-        monkeypatch.setattr(fetchers, "_ZILLOW_CACHE", tmp_path / "nocache.csv")
-        monkeypatch.setattr(fetchers, "ZILLOW_ZORI_URL", url)
+        monkeypatch.setattr(fetchers._edgar, "_ZILLOW_CACHE", tmp_path / "nocache.csv")
+        monkeypatch.setattr(fetchers._edgar, "ZILLOW_ZORI_URL", url)
         assert fetchers.get_zillow_rent_yoy() is None
 
 
@@ -255,7 +255,7 @@ class TestBlsCpiBasket:
                 }],
             }]}
         }
-        monkeypatch.setattr(fetchers, "_BLS_API_KEY", "fake-bls-key")
+        monkeypatch.setattr(fetchers._osint, "_BLS_API_KEY", "fake-bls-key")
         monkeypatch.setattr(fetchers._session, "post", self._mock_post(body))
         result = fetchers.get_cpi_basket_yoy()
         assert result["yoy_pct"] is not None
@@ -269,7 +269,7 @@ class TestBlsCpiBasket:
             for i in range(13)
         ]
         body = {"Results": {"series": [{"seriesID": "APU0000702111", "data": data_pts}]}}
-        monkeypatch.setattr(fetchers, "_BLS_API_KEY", "")
+        monkeypatch.setattr(fetchers._osint, "_BLS_API_KEY", "")
         monkeypatch.setattr(fetchers._session, "post", self._mock_post(body))
         result = fetchers.get_cpi_basket_yoy()
         assert result["yoy_pct"] is not None
@@ -277,10 +277,10 @@ class TestBlsCpiBasket:
 
     def test_empty_series_returns_none_yoy(self, monkeypatch):
         body = {"Results": {"series": []}}
-        monkeypatch.setattr(fetchers, "_BLS_API_KEY", "")
+        monkeypatch.setattr(fetchers._osint, "_BLS_API_KEY", "")
         monkeypatch.setattr(fetchers._session, "post", self._mock_post(body))
         # EIA call will be blocked, so result depends only on BLS
-        monkeypatch.setattr(fetchers, "EIA_API_KEY", "")
+        monkeypatch.setattr(fetchers._osint, "EIA_API_KEY", "")
         result = fetchers.get_cpi_basket_yoy()
         assert result["yoy_pct"] is None
 
@@ -294,7 +294,7 @@ class TestBlsCpiBasket:
 # ── _sign_cache / _verify_cache roundtrip ────────────────────────────────────
 class TestCacheSigningRoundtrip:
     def test_roundtrip_valid(self, monkeypatch, tmp_path):
-        monkeypatch.setattr(fetchers, "_CACHE_SIGNING_KEY", b"test-key-for-signing-0123456789")
+        monkeypatch.setattr(fetchers._config, "_CACHE_SIGNING_KEY", b"test-key-for-signing-0123456789")
         content = b'{"bank_run": 1.5, "ts": 1700000000}'
         sig = fetchers._sign_cache(content)
         assert sig is not None
@@ -303,7 +303,7 @@ class TestCacheSigningRoundtrip:
         assert fetchers._verify_cache(content, sig_path) is True
 
     def test_tampered_content_fails(self, monkeypatch, tmp_path):
-        monkeypatch.setattr(fetchers, "_CACHE_SIGNING_KEY", b"test-key-for-signing-0123456789")
+        monkeypatch.setattr(fetchers._config, "_CACHE_SIGNING_KEY", b"test-key-for-signing-0123456789")
         content = b'{"bank_run": 1.5}'
         sig = fetchers._sign_cache(content)
         sig_path = tmp_path / "cache.sig"
@@ -312,17 +312,17 @@ class TestCacheSigningRoundtrip:
         assert fetchers._verify_cache(tampered, sig_path) is False
 
     def test_no_signing_key_returns_falsy(self, monkeypatch):
-        monkeypatch.setattr(fetchers, "_CACHE_SIGNING_KEY", b"")
+        monkeypatch.setattr(fetchers._config, "_CACHE_SIGNING_KEY", b"")
         assert not fetchers._sign_cache(b"data")
 
     def test_no_signing_key_verify_returns_true(self, tmp_path, monkeypatch):
         """When no signing key, _verify_cache always passes (unsigned caches are allowed)."""
-        monkeypatch.setattr(fetchers, "_CACHE_SIGNING_KEY", b"")
+        monkeypatch.setattr(fetchers._config, "_CACHE_SIGNING_KEY", b"")
         content = b'{"ok": true}'
         result = fetchers._verify_cache(content, tmp_path / "nonexistent.sig")
         assert result is True
 
     def test_missing_sig_file_with_key_returns_false(self, tmp_path, monkeypatch):
         """Signing key set but no sig file = cache integrity unverifiable → rejected."""
-        monkeypatch.setattr(fetchers, "_CACHE_SIGNING_KEY", b"test-key-for-signing-0123456789")
+        monkeypatch.setattr(fetchers._config, "_CACHE_SIGNING_KEY", b"test-key-for-signing-0123456789")
         assert fetchers._verify_cache(b"data", tmp_path / "nonexistent.sig") is False

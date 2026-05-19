@@ -41,6 +41,23 @@ _LEVEL_RANK: Dict[str, int] = {"GREEN": 1, "AMBER": 2, "RED": 3, "N/A": 0}
 def max_level(a: str, b: str) -> str:
     return a if _LEVEL_RANK.get(a, 0) >= _LEVEL_RANK.get(b, 0) else b
 
+
+@dataclass
+class MetricValue:
+    """Typed container for a single fetcher result, ready for DB persistence."""
+    name:        str
+    signal:      str              # "GREEN" | "AMBER" | "RED" | "N/A"
+    detail:      str
+    source:      Optional[str]  = None
+    unit:        Optional[str]  = None
+    description: Optional[str] = None
+    is_stale:    bool           = False
+    value_num:   Optional[float] = None
+
+    def __post_init__(self) -> None:
+        if self.signal not in _VALID_LEVELS:
+            raise ValueError(f"MetricValue.signal must be one of {_VALID_LEVELS}, got {self.signal!r}")
+
 # ---------- Numeric helpers ----------
 _num_pat = re.compile(r"([-+]?\d+(\.\d+)?)")
 
@@ -217,6 +234,15 @@ def db_save_observation(con: sqlite3.Connection, run_id: int,
           source=excluded.source,
           is_stale=excluded.is_stale
     """, (run_id, metric_id, signal, val_num, val_text, details, source, int(bool(is_stale))))
+
+def db_save_metric_value(con: sqlite3.Connection, run_id: int, mv: MetricValue) -> None:
+    """Persist a MetricValue to the observations table."""
+    db_save_observation(
+        con, run_id, mv.name, mv.signal, mv.detail,
+        source=mv.source, unit=mv.unit, description=mv.description,
+        is_stale=mv.is_stale, value_num=mv.value_num,
+    )
+
 
 def db_finalize(con: sqlite3.Connection, run_id: int) -> None:
     con.commit()
