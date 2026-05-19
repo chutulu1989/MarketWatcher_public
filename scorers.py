@@ -35,6 +35,7 @@ __all__ = [
     "score_wiki_gme_views", "score_tsa_throughput", "score_github_gme",
     "score_cuts_priced_in", "score_bank_stress_proxy", "score_revision_breadth",
     "score_gme_ftd",
+    "score_joint_conditions",
 ]
 
 def score_sofr_volume(vol_b: Optional[float]) -> Signal:
@@ -1276,3 +1277,130 @@ def score_gme_ftd(data: Dict[str, Any]) -> Signal:
     if ftd > 0:
         return Signal("GREEN", detail)
     return Signal("GREEN", f"GME FTD 0 shares{suffix}")
+
+
+# ── Joint condition scoring ────────────────────────────────────────────────────
+def score_joint_conditions(lookup: Dict[str, str]) -> List[Signal]:
+    """Named composite signals from joint conditions across metrics.
+
+    Accepts a dict of {metric_name: signal_level} and returns a list of active
+    Signals. Only RED/AMBER composites are returned — when everything is clean
+    the list is empty. Each Signal.detail begins with the pattern name in CAPS.
+    """
+    def _s(name: str) -> str:
+        return lookup.get(name, "N/A")
+
+    def _red(name: str) -> bool:
+        return _s(name) == "RED"
+
+    def _ar(name: str) -> bool:  # amber or red
+        return _s(name) in ("RED", "AMBER")
+
+    results: List[Signal] = []
+
+    # ── 1. CARRY UNWIND ───────────────────────────────────────────────────────
+    # JPY squeeze confirmed by multi-asset corroboration
+    if _ar("USD/JPY (carry proxy)"):
+        n = sum([
+            _red("VIX curve (M1 vs M2)"),
+            _red("2s10s yield curve"),
+            _red("MOVE (Treasury volatility)"),
+            _ar("NFCI (financial conditions)"),
+            _red("Nikkei 225 (carry proxy)"),
+            _red("EUR/JPY (broad yen signal)"),
+        ])
+        if _red("USD/JPY (carry proxy)") and n >= 3:
+            results.append(Signal("RED",
+                f"CARRY UNWIND: USD/JPY RED + {n}/6 corroborating stress signals "
+                "(VIX/curve/MOVE/global) — forced yen decompression underway"))
+        elif n >= 2:
+            results.append(Signal("AMBER",
+                f"CARRY UNWIND: Yen stress + {n}/6 corroborating signals "
+                "— monitor for carry unwind acceleration"))
+
+    # ── 2. FUNDING CRACK ──────────────────────────────────────────────────────
+    # Repo/interbank plumbing impairment across multiple rate metrics
+    n = sum([
+        _ar("SOFR – EFFR spread"),
+        _ar("SOFR–BGCR spread"),
+        _red("RRP total & counterparties"),
+        _ar("UST repo fails"),
+        _ar("FRA-OIS proxy (SOFR90-EFFR)"),
+    ])
+    if n >= 3:
+        sev = "RED" if (n >= 4 or _red("SOFR – EFFR spread")) else "AMBER"
+        results.append(Signal(sev,
+            f"FUNDING CRACK: {n}/5 repo/plumbing metrics stressed "
+            "(SOFR-EFFR/BGCR/RRP/fails) — interbank funding impairment"))
+
+    # ── 3. DURATION STRESS ────────────────────────────────────────────────────
+    # UST market stress: vol spike + curve/auction/real-rate corroboration
+    if _ar("MOVE (Treasury volatility)"):
+        n = sum([
+            _red("3m10y yield curve"),
+            _red("2s10s yield curve"),
+            _ar("Auction tail (2Y/10Y/30Y)"),
+            _ar("Auction health: 10Y"),
+            _ar("10Y TIPS real yield"),
+        ])
+        if _red("MOVE (Treasury volatility)") and n >= 3:
+            results.append(Signal("RED",
+                f"DURATION STRESS: MOVE RED + {n}/5 UST market impairment signals "
+                "(curve/auction/real yield) — Treasury market under siege"))
+        elif n >= 2:
+            results.append(Signal("AMBER",
+                f"DURATION STRESS: MOVE elevated + {n}/5 UST market signals "
+                "— duration risk building"))
+
+    # ── 4. CREDIT CASCADE ─────────────────────────────────────────────────────
+    # Spread widening spreading from HY → IG → cross-market
+    if _ar("HY OAS") or _red("IG OAS (BAMLC0A0CM)"):
+        n = sum([
+            _red("HY OAS"),
+            _red("IG OAS (BAMLC0A0CM)"),
+            _ar("Baa–10Y spread (credit risk)"),
+            _ar("BBB OAS (fallen-angel cliff)"),
+            _ar("CP–T-bill spread (TED proxy)"),
+            _ar("Euro HY OAS"),
+            _ar("EMB–LQD 1M return spread"),
+        ])
+        if _red("HY OAS") and _red("IG OAS (BAMLC0A0CM)") and n >= 4:
+            results.append(Signal("RED",
+                f"CREDIT CASCADE: HY+IG both RED, {n}/7 credit signals elevated "
+                "(cross-market spread widening) — systemic credit stress"))
+        elif n >= 3:
+            results.append(Signal("AMBER",
+                f"CREDIT CASCADE: {n}/7 credit metrics stressed "
+                "(HY/IG/Baa/fallen-angel) — spread contagion risk"))
+
+    # ── 5. LIQUIDITY CRUNCH ───────────────────────────────────────────────────
+    # System-wide liquidity drain across Fed, Treasury, and funding channels
+    n = sum([
+        _ar("Fed balance sheet WoW delta"),
+        _ar("Bank reserves (WRESBAL)"),
+        _red("TGA balance"),
+        _red("RRP total & counterparties"),
+        _ar("NFCI (financial conditions)"),
+        _ar("OFR Financial Stress Index"),
+    ])
+    if n >= 4:
+        sev = "RED" if n >= 5 else "AMBER"
+        results.append(Signal(sev,
+            f"LIQUIDITY CRUNCH: {n}/6 liquidity metrics stressed "
+            "(Fed BS/reserves/TGA/RRP/NFCI) — system-wide liquidity drain"))
+
+    # ── 6. VOL SPIKE ──────────────────────────────────────────────────────────
+    # Tail hedging demand across equity and rates vol simultaneously
+    n = sum([
+        _red("VIX curve (M1 vs M2)"),
+        _red("VVIX (vol-of-VIX)"),
+        _red("MOVE (Treasury volatility)"),
+        _red("Vol risk premium (VIX/RV)"),
+    ])
+    if n >= 3:
+        sev = "RED" if n == 4 else "AMBER"
+        results.append(Signal(sev,
+            f"VOL SPIKE: {n}/4 vol metrics RED "
+            "(VIX/VVIX/MOVE/VRP) — tail risk pricing at extremes"))
+
+    return results

@@ -79,6 +79,12 @@ except Exception:
     def _scrub_secrets_db(msg: str) -> str:  # type: ignore[misc]
         return msg
 
+try:
+    from scorers import score_joint_conditions as _score_joint_conditions
+except Exception:
+    def _score_joint_conditions(lookup):  # type: ignore[misc]
+        return []
+
 _OSINT_CFG_DEFAULT = {
     "google_trends": {
         "enabled": True,
@@ -2085,6 +2091,7 @@ def render_analysis(latest_df, counts, deltas: dict | None = None, weighted_scor
     )
 
     patterns = _detect_patterns(lookup, red_metrics, amber_metrics)
+    composites = _score_joint_conditions(lookup)
 
     # ── Render ────────────────────────────────────────────────────────────────
     st.markdown(section_label("SITREP — SITUATION REPORT"), unsafe_allow_html=True)
@@ -2104,6 +2111,29 @@ def render_analysis(latest_df, counts, deltas: dict | None = None, weighted_scor
   <div style="font-family:Roboto Mono,monospace;font-size:9px;color:{OB['text_dim']};margin-top:6px;">
     STRESS INDEX {score}/100 &nbsp;|&nbsp; {red_n} CRITICAL &nbsp;|&nbsp; {amber_n} CAUTION &nbsp;|&nbsp; {len(red_cats)} SECTORS IN ALERT
   </div>
+</div>"""), unsafe_allow_html=True)
+
+    # Composite joint-condition signals
+    if composites:
+        st.markdown(section_label("COMPOSITE SIGNALS"), unsafe_allow_html=True)
+        for cs in composites:
+            cs_col = OB["red"] if cs.level == "RED" else OB["amber"]
+            cs_bg  = OB["red_bg"] if cs.level == "RED" else OB["amber_bg"]
+            cs_cors = corners(cs_col)
+            # Extract pattern name (everything before the first colon)
+            _parts = cs.detail.split(":", 1)
+            _cs_name  = _parts[0].strip()
+            _cs_body  = _parts[1].strip() if len(_parts) > 1 else cs.detail
+            st.markdown(_html(f"""
+<div style="position:relative;background:{cs_bg};border:1px solid {cs_col}40;
+            border-left:3px solid {cs_col};padding:9px 14px;margin-bottom:7px;">
+  {cs_cors}
+  <div style="font-family:Roboto Mono,monospace;font-size:9px;font-weight:700;
+              color:{cs_col};letter-spacing:.15em;margin-bottom:4px;">
+    {dot(cs.level, 8)}&nbsp;&nbsp;{_cs_name}
+  </div>
+  <div style="font-family:Roboto Mono,monospace;font-size:10.5px;color:{OB['text_label']};
+              line-height:1.5;">{_cs_body}</div>
 </div>"""), unsafe_allow_html=True)
 
     # Pattern alerts
@@ -2223,6 +2253,9 @@ def render_analysis(latest_df, counts, deltas: dict | None = None, weighted_scor
     active_patterns_txt = "\n".join(
         f"  [{label}] {desc[:120]}" for label, _, desc in patterns
     ) if patterns else "  None detected."
+    composites_txt = "\n".join(
+        f"  [{cs.level}] {cs.detail[:120]}" for cs in composites
+    ) if composites else "  None active."
     red_txt   = "\n".join(f"  RED   {m}: {details.get(m,'')[:80]}" for m in red_metrics)   or "  None"
     amber_txt = "\n".join(f"  AMBER {m}: {details.get(m,'')[:80]}" for m in amber_metrics) or "  None"
     cat_summary = "\n".join(
@@ -2235,6 +2268,9 @@ THREAT LEVEL : {threat_lvl}
 STRESS SCORE : {score}/100
 RED SIGNALS  : {red_n}
 AMBER SIGNALS: {amber_n}
+
+COMPOSITE SIGNALS:
+{composites_txt}
 
 ACTIVE PATTERNS:
 {active_patterns_txt}

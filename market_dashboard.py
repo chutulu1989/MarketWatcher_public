@@ -668,6 +668,16 @@ def _run() -> dict:
     md.append("")
     md.append(f"**Summary:** RED={reds}, AMBER={ambers}, GREEN={greens}")
 
+    # Composite joint-condition signals
+    _lookup = dict(zip(df["Metric"], df["Signal"]))
+    _composites = score_joint_conditions(_lookup)
+    if _composites:
+        md.append("")
+        md.append("## COMPOSITE SIGNALS")
+        for cs in _composites:
+            _ce = {"RED": "🔴", "AMBER": "🟠"}.get(cs.level, "⚪")
+            md.append(f"- {_ce} {cs.detail}")
+
     md_path = os.path.join(REPORT_DIR, f"{datestamp}_market_report.md")
     with open(md_path, "w", encoding="utf-8") as f:
         f.write("\n".join(md))
