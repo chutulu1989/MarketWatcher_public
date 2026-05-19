@@ -109,6 +109,7 @@ METRIC_META: Dict[str, Tuple[str, str]] = {
     "CIP deviation (USD/JPY)":       ("Yahoo+FRED",    "bps"),
     "TGA balance (daily)":           ("Treasury",      "USD"),
     "UST repo fails":                ("NYFed",         "USD"),
+    "OTR/OFTR 10Y spread":          ("NYFed",         "bps"),
     # NY Fed reference rate metrics
     "SOFR daily volume":             ("NYFed",         "B USD"),
     "SOFR–BGCR spread":              ("NYFed",         "bps"),
@@ -236,6 +237,7 @@ _FETCH_PLAN: list[tuple[str, str]] = [
     ("emb_lqd",      "get_emb_lqd_spread"),
     ("finra_ats",    "get_finra_ats_dark_pool_share"),
     ("ust_fails",    "get_ust_repo_fails"),
+    ("otr_oftr",     "get_ontherun_offtherun_spread"),
     ("sofr_vol",     "get_sofr_volume_b"),
     ("sofr_bgcr",    "get_sofr_bgcr_tgcr"),
     ("bdi",          "get_bdi"),
@@ -621,6 +623,9 @@ def _run() -> dict:
     sig = score_ust_repo_fails(_v("ust_fails"))
     rows.append(["UST repo fails", sig.level, sig.detail])
 
+    sig = score_otr_oftr_spread(_v("otr_oftr"))
+    rows.append(["OTR/OFTR 10Y spread", sig.level, sig.detail])
+
     sig = score_sofr_volume(_v("sofr_vol"))
     rows.append(["SOFR daily volume", sig.level, sig.detail])
 
@@ -730,6 +735,7 @@ def _run() -> dict:
         "30Y Mortgage–10Y spread":            F.get("mort_spread"),
         "VVIX (vol-of-VIX)":                 F.get("vvix"),
         "SOFR daily volume":                  F.get("sofr_vol"),
+        "OTR/OFTR 10Y spread":               F.get("otr_oftr"),
         "SOFR–BGCR spread":                  round((float(_gcr["sofr"]) - float(_gcr["bgcr"])) * 100, 2)
                                              if _gcr.get("sofr") is not None and _gcr.get("bgcr") is not None
                                              else None,

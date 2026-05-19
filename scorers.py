@@ -7,7 +7,7 @@ from config import _t, _t_reg
 
 __all__ = [
     "score_sofr_volume", "score_sofr_bgcr_spread", "score_bgcr_tgcr_spread",
-    "score_ust_repo_fails", "score_rrp", "score_move", "score_nfci", "score_stlfsi",
+    "score_ust_repo_fails", "score_otr_oftr_spread", "score_rrp", "score_move", "score_nfci", "score_stlfsi",
     "score_baa10y", "score_usd_index", "score_sofr_effr", "score_srf",
     "score_vix_curve", "score_fed_sec_lending", "score_hy_oas",
     "score_intraday_rates_moves", "score_microstructure", "score_usdjpy",
@@ -47,6 +47,17 @@ def score_sofr_volume(vol_b: Optional[float]) -> Signal:
     if vol_b < 2500:
         return Signal("AMBER", f"SOFR volume ${vol_b:.0f}B/day (below normal range)")
     return Signal("GREEN", f"SOFR volume ${vol_b:.0f}B/day")
+
+def score_otr_oftr_spread(spread_bps: Optional[float]) -> Signal:
+    """On-the-run / off-the-run 10Y Treasury spread. Widens during liquidity fragmentation."""
+    if spread_bps is None:
+        return Signal("N/A", "OTR/OFTR spread unavailable (NY Fed TSS endpoint)")
+    if spread_bps > 15:
+        return Signal("RED",   f"OTR/OFTR 10Y spread {spread_bps:.1f}bps — UST liquidity fragmentation")
+    if spread_bps > 5:
+        return Signal("AMBER", f"OTR/OFTR 10Y spread {spread_bps:.1f}bps — elevated liquidity premium")
+    return Signal("GREEN", f"OTR/OFTR 10Y spread {spread_bps:.1f}bps")
+
 
 def score_sofr_bgcr_spread(sofr_pct: Optional[float], bgcr_pct: Optional[float]) -> Signal:
     """SOFR minus BGCR in bps. Bilateral repo priced above tri-party = stress."""

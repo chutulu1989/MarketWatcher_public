@@ -222,6 +222,7 @@ CATEGORIES = {
         "Auction tail (2Y/10Y/30Y)",
         "FINRA ATS dark pool share",
         "UST repo fails",
+        "OTR/OFTR 10Y spread",
     ],
     "CFTC COT": [
         "COT: 10Y Treasury spec net", "COT: JPY spec net",

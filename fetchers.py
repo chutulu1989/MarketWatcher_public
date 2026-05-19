@@ -176,6 +176,7 @@ __all__ = [
     "get_earnings_revision_breadth", "get_financial_news_sentiment",
     "get_edgar_auditor_surge",
     "get_finra_ats_dark_pool_share",
+    "get_ontherun_offtherun_spread",
     # ── Impure scorers (state lives in this module) ────────────────────────────
     "score_cushing", "score_google_trends", "score_steam_players",
     "score_stocktwits_gme", "score_edgar_auditor_surge",
@@ -3428,6 +3429,38 @@ def get_edgar_auditor_surge() -> Dict[str, Any]:
     result["top_new"]            = new_entities[:5]
     _log_fetch_ok("EDGAR:auditor_surge")
     return result
+
+
+def get_ontherun_offtherun_spread() -> Optional[float]:
+    """OTR/OFTR 10Y Treasury spread in bps via NY Fed TSS API.
+    Tries two TSS endpoint paths; returns None when unavailable.
+    Normal range: 1–3 bps. Widens sharply during settlement/liquidity stress."""
+    start, end = _last_bdays(5)
+    params = {"startDate": start, "endDate": end, "format": "json"}
+    paths = [
+        "/api/tss/results/search.json",
+        "/api/tss/search.json",
+    ]
+    for path in paths:
+        j = _nyf_json(path, params)
+        if not j:
+            continue
+        rows = j.get("tss") or j.get("results") or j.get("data") or []
+        if not isinstance(rows, list) or not rows:
+            continue
+        try:
+            for row in reversed(rows):
+                for fld in ("otrSpread", "otrOftrSpread", "spread",
+                            "liquidityPremium", "otr_spread", "otr_oftr_spread"):
+                    val = row.get(fld)
+                    if val is not None:
+                        v = float(val)
+                        # Normalise: values < 1 assumed to be in percent, convert to bps
+                        return round(v * 100 if abs(v) < 1 else v, 2)
+        except Exception:
+            continue
+    _log_fetch_error("NYFed:OTR/OFTR", Exception("no data in TSS response"))
+    return None
 
 
 def score_edgar_auditor_surge(data: Dict[str, Any]) -> "Signal":
