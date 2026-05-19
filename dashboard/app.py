@@ -958,24 +958,11 @@ def _market_clock_html() -> str:
 # ── Sidebar navigation ─────────────────────────────────────────────────────────
 _NAV_SECTIONS = [
     "DASHBOARD",
-    "SIGNAL HISTORY",
-    "TIME SERIES",
-    "ANALYTICS",
     "SITREP / ANALYSIS",
-    "SEC FILINGS",
-    "FULL TABLE",
+    "ANALYTICS",
+    "INTEL",
+    "SYSTEM",
     "GAMESHIRE WAR ROOM",
-    "OSINT CONFIG",
-    "SIGNAL TAPE",
-    "ALERT LOG",
-    "STRESS EPISODES",
-    "TWEET × PRICE",
-    "MACRO CALENDAR",
-    "CO-OCCURRENCE",
-    "SCORE WATERFALL",
-    "LEAD / LAG",
-    "DATA HEALTH",
-    "METRIC DRILL-DOWN",
 ]
 
 
@@ -4156,6 +4143,58 @@ def render_osint_config() -> None:
 </div>"""), unsafe_allow_html=True)
 
 
+# ── Consolidated hub renderers ────────────────────────────────────────────────
+def _render_analytics_hub(all_df, latest_df) -> None:
+    _sv_err = f'<div style="font-family:Roboto Mono,monospace;font-size:11px;color:{OB["text_dim"]};padding:24px;">signal_views module not available</div>'
+
+    tabs = st.tabs([
+        "OVERVIEW", "SCORE WATERFALL", "STRESS EPISODES",
+        "SIGNAL HISTORY", "TIME SERIES", "CO-OCCURRENCE",
+        "LEAD / LAG", "MACRO CALENDAR", "SIGNAL TAPE",
+        "ALERT LOG", "METRIC DRILL-DOWN",
+    ])
+    with tabs[0]:
+        render_analytics(all_df, latest_df)
+    with tabs[1]:
+        _sv.render_score_waterfall(latest_df, CATEGORIES, CATEGORY_WEIGHTS, KNOWN_STUBS) if _SV_AVAILABLE else st.markdown(_html(_sv_err), unsafe_allow_html=True)
+    with tabs[2]:
+        _sv.render_stress_episodes(all_df, CATEGORIES, CATEGORY_WEIGHTS, KNOWN_STUBS) if _SV_AVAILABLE else st.markdown(_html(_sv_err), unsafe_allow_html=True)
+    with tabs[3]:
+        render_signal_history(all_df)
+    with tabs[4]:
+        render_timeseries(all_df)
+    with tabs[5]:
+        _sv.render_cooccurrence(all_df, CATEGORIES) if _SV_AVAILABLE else st.markdown(_html(_sv_err), unsafe_allow_html=True)
+    with tabs[6]:
+        _sv.render_lead_lag(all_df, CATEGORIES) if _SV_AVAILABLE else st.markdown(_html(_sv_err), unsafe_allow_html=True)
+    with tabs[7]:
+        _sv.render_macro_calendar(all_df, CATEGORIES, CATEGORY_WEIGHTS, KNOWN_STUBS) if _SV_AVAILABLE else st.markdown(_html(_sv_err), unsafe_allow_html=True)
+    with tabs[8]:
+        _sv.render_signal_tape(all_df, CATEGORIES) if _SV_AVAILABLE else st.markdown(_html(_sv_err), unsafe_allow_html=True)
+    with tabs[9]:
+        _sv.render_alert_log(all_df, CATEGORIES) if _SV_AVAILABLE else st.markdown(_html(_sv_err), unsafe_allow_html=True)
+    with tabs[10]:
+        _sv.render_metric_drilldown(all_df) if _SV_AVAILABLE else st.markdown(_html(_sv_err), unsafe_allow_html=True)
+
+
+def _render_intel_hub() -> None:
+    tabs = st.tabs(["SEC FILINGS", "TWEET × PRICE"])
+    with tabs[0]:
+        render_sec_filings()
+    with tabs[1]:
+        _sv.render_tweet_price() if _SV_AVAILABLE else st.info("signal_views not available")
+
+
+def _render_system_hub(latest_df) -> None:
+    tabs = st.tabs(["DATA HEALTH", "OSINT CONFIG", "FULL TABLE"])
+    with tabs[0]:
+        _sv.render_data_health() if _SV_AVAILABLE else st.info("signal_views not available")
+    with tabs[1]:
+        render_osint_config()
+    with tabs[2]:
+        render_table(latest_df)
+
+
 # ── Dashboard tab (default overview) ─────────────────────────────────────────
 def _render_dashboard_tab(latest_df, deltas, streaks) -> None:
     """Renders the full signal grid, GME panel, and movers — DASHBOARD tab only."""
@@ -4236,24 +4275,11 @@ def main() -> None:
     # ── Tab-dispatched content ─────────────────────────────────────────────────
     _NAV_DISPATCH = {
         "DASHBOARD":          lambda: _render_dashboard_tab(latest_df, deltas, streaks),
-        "SIGNAL HISTORY":     lambda: render_signal_history(all_df),
-        "TIME SERIES":        lambda: render_timeseries(all_df),
-        "ANALYTICS":          lambda: render_analytics(all_df, latest_df),
         "SITREP / ANALYSIS":  lambda: render_analysis(latest_df, counts, deltas, w_score),
-        "SEC FILINGS":        lambda: render_sec_filings(),
-        "FULL TABLE":         lambda: render_table(latest_df),
+        "ANALYTICS":          lambda: _render_analytics_hub(all_df, latest_df),
+        "INTEL":              lambda: _render_intel_hub(),
+        "SYSTEM":             lambda: _render_system_hub(latest_df),
         "GAMESHIRE WAR ROOM": lambda: render_gameshire_warroom(),
-        "OSINT CONFIG":       lambda: render_osint_config(),
-        "SIGNAL TAPE":        lambda: _sv.render_signal_tape(all_df, CATEGORIES) if _SV_AVAILABLE else st.info("signal_views not available"),
-        "ALERT LOG":          lambda: _sv.render_alert_log(all_df, CATEGORIES) if _SV_AVAILABLE else st.info("signal_views not available"),
-        "STRESS EPISODES":    lambda: _sv.render_stress_episodes(all_df, CATEGORIES, CATEGORY_WEIGHTS, KNOWN_STUBS) if _SV_AVAILABLE else st.info("signal_views not available"),
-        "TWEET × PRICE":      lambda: _sv.render_tweet_price() if _SV_AVAILABLE else st.info("signal_views not available"),
-        "MACRO CALENDAR":     lambda: _sv.render_macro_calendar(all_df, CATEGORIES, CATEGORY_WEIGHTS, KNOWN_STUBS) if _SV_AVAILABLE else st.info("signal_views not available"),
-        "CO-OCCURRENCE":      lambda: _sv.render_cooccurrence(all_df, CATEGORIES) if _SV_AVAILABLE else st.info("signal_views not available"),
-        "SCORE WATERFALL":    lambda: _sv.render_score_waterfall(latest_df, CATEGORIES, CATEGORY_WEIGHTS, KNOWN_STUBS) if _SV_AVAILABLE else st.info("signal_views not available"),
-        "LEAD / LAG":         lambda: _sv.render_lead_lag(all_df, CATEGORIES) if _SV_AVAILABLE else st.info("signal_views not available"),
-        "DATA HEALTH":        lambda: _sv.render_data_health() if _SV_AVAILABLE else st.info("signal_views not available"),
-        "METRIC DRILL-DOWN":  lambda: _sv.render_metric_drilldown(all_df) if _SV_AVAILABLE else st.info("signal_views not available"),
     }
     try:
         _NAV_DISPATCH.get(active or "DASHBOARD", lambda: None)()
