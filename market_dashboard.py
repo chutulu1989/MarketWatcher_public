@@ -3,18 +3,18 @@
 """
 market_dashboard -- thin orchestrator.
 
-Data fetching:  fetchers.py
+Data fetching:  fetchers/ package  (dispatched via _mw_fetch.parallel_fetch)
 Scoring:        scorers.py
 DB / utilities: db.py
+Metadata:       _mw_meta.py  (METRIC_META, fetch plan, cadence)
+Fetch infra:    _mw_fetch.py (lock, parallel_fetch)
 """
 from __future__ import annotations
-import json as _json
 import os, sys, datetime as dt
-from pathlib import Path
 import pandas as pd
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
 
-from typing import Any, Dict, Tuple
+
 import config as _config
 from alerts import dispatch_alerts
 from db import (
@@ -28,367 +28,23 @@ from db import (
     _log_fetch_error, _log_fetch_ok,
     db_upsert_outcome, MetricValue,
 )
-import fetchers           # module ref — needed for _stale_metrics access
-from fetchers import *   # all get_* functions + impure scorers + infrastructure
-from scorers import *    # all pure score_* functions
+import fetchers                            # module ref — _stale_metrics access
+from fetchers._config import ROOT, DATA_DIR, REPORT_DIR
+# Impure scorers live in fetchers (they hold mutable state / caches)
+from fetchers import (
+    score_cushing,
+    score_google_trends,
+    score_edgar_auditor_surge,
+    score_financial_news_sentiment,
+)
+from scorers import *                      # all pure score_* functions
+from _mw_meta import METRIC_META           # source/unit registry
+from _mw_fetch import parallel_fetch, _acquire_lock, _release_lock
 
-# ---------- Metric metadata ----------
-METRIC_META: Dict[str, Tuple[str, str]] = {
-    "RRP total & counterparties":    ("FRED",          "USD"),
-    "SOFR – EFFR spread":            ("FRED",          "bps"),
-    "Standing Repo Facility usage":  ("NYFed",         "USD"),
-    "Fed securities lending":        ("NYFed",         "USD"),
-    "VIX curve (M1 vs M2)":         ("Yahoo",         "index"),
-    "TLT & UST10y intraday":         ("Yahoo",         "mixed"),
-    "HY OAS":                        ("FRED",          "%"),
-    "Baa–10Y spread (credit risk)":  ("FRED",          "bps"),
-    "MOVE (Treasury volatility)":    ("FRED",          "index"),
-    "NFCI (financial conditions)":   ("FRED",          "index"),
-    "STLFSI4 (financial stress)":    ("FRED",          "index"),
-    "USD index (DTWEXBGS)":          ("FRED",          "index"),
-    "Japan 10Y (JGB10)":             ("FRED",          "%"),
-    "USD/JPY (carry proxy)":         ("Yahoo",         "pct/day"),
-    "US10Y–JP10Y spread":            ("FRED",          "bps"),
-    "Exchange microstructure":       ("Polygon/FINRA", "n/a"),
-    # Reserve plumbing
-    "TGA balance":                   ("FRED",          "USD"),
-    "Bank reserves (WRESBAL)":       ("FRED",          "USD"),
-    "OBFR–EFFR spread":              ("FRED",          "bps"),
-    # Credit
-    "IG OAS (BAMLC0A0CM)":           ("FRED",          "%"),
-    "CP–T-bill spread (TED proxy)":  ("FRED",          "bps"),
-    # Yield curve
-    "2s10s yield curve":             ("FRED",          "bps"),
-    "3m10y yield curve":             ("FRED",          "bps"),
-    # Real rates
-    "10Y TIPS real yield":           ("FRED",          "%"),
-    "10Y breakeven inflation":       ("FRED",          "%"),
-    "30Y Mortgage–10Y spread":       ("FRED",          "bps"),
-    # Vol / tail
-    "VVIX (vol-of-VIX)":             ("Yahoo",         "index"),
-    "SKEW (tail risk)":              ("Yahoo",         "index"),
-    # VIX term structure / divergence
-    "VIX front-end (VIX9D/VIX1D)":  ("Yahoo",         "index"),
-    "MOVE/VIX ratio":                ("computed",      "ratio"),
-    # Gold / trust
-    "Gold vs real yields":           ("Yahoo+FRED",    "USD/%"),
-    # EM stress
-    "EM FX stress (TRY/BRL)":       ("Yahoo",         "% change"),
-    # Liquidity velocity
-    "Fed balance sheet WoW delta":   ("FRED",          "USD"),
-    "RRP weekly velocity":           ("FRED",          "USD"),
-    "TGA weekly velocity":           ("FRED",          "USD"),
-    # FRA-OIS proxy
-    "FRA-OIS proxy (SOFR90-EFFR)":  ("FRED",          "bps"),
-    # Equity internals
-    "Equity breadth (RSP/SPY & IWM/SPY)": ("Yahoo",    "ratio"),
-    "SPY put/call ratio":            ("Yahoo",         "ratio"),
-    # Japan carry / JGB acceleration
-    "JGB 10Y velocity (MoM bps)":   ("FRED",          "bps/mo"),
-    "Nikkei 225 (carry proxy)":      ("Yahoo",         "% change"),
-    "EUR/JPY (broad yen signal)":    ("Yahoo",         "% change"),
-    # Premium-data stubs
-    "Cross-currency basis":          ("n/a",           "bps"),
-    "Primary dealer net UST":        ("NYFed",         "USD"),
-    "Rate expectations (SOFR/FedWatch)": ("FRED+CME",   "bps"),
-    "COT: 10Y Treasury spec net":    ("CFTC",          "contracts"),
-    "COT: JPY spec net":             ("CFTC",          "contracts"),
-    "COT: S&P 500 spec net":         ("CFTC",          "contracts"),
-    "COT: Gold spec net":            ("CFTC",          "contracts"),
-    "COT: EUR spec net":             ("CFTC",          "contracts"),
-    "Auction health: 2Y":            ("Treasury",      "ratio/%"),
-    "Auction health: 10Y":           ("Treasury",      "ratio/%"),
-    "Auction health: 30Y":           ("Treasury",      "ratio/%"),
-    "BBB OAS (fallen-angel cliff)":  ("FRED",          "%"),
-    "CCC/BB OAS ratio":              ("FRED",          "ratio"),
-    "C&I loan tightening":           ("FRED",          "%net"),
-    "OFR Financial Stress Index":    ("FRED/OFR",      "index"),
-    "ANFCI (adj. fin. conditions)":  ("FRED",          "index"),
-    "Initial jobless claims":        ("FRED",          "persons"),
-    "Vol risk premium (VIX/RV)":     ("Yahoo",         "ratio"),
-    "SPX skew slope":                ("Yahoo",         "vol pts"),
-    "CIP deviation (USD/JPY)":       ("Yahoo+FRED",    "bps"),
-    "TGA balance (daily)":           ("Treasury",      "USD"),
-    "UST repo fails":                ("NYFed",         "USD"),
-    "OTR/OFTR 10Y spread":          ("NYFed",         "bps"),
-    # NY Fed reference rate metrics
-    "SOFR daily volume":             ("NYFed",         "B USD"),
-    "SOFR–BGCR spread":              ("NYFed",         "bps"),
-    "BGCR–TGCR spread":              ("NYFed",         "bps"),
-    "WTI crude 5d move":             ("Yahoo",         "%"),
-    "Copper/Gold ratio":             ("Yahoo",         "ratio"),
-    "Euro HY OAS":                   ("FRED",          "%"),
-    "EMB–LQD 1M return spread":      ("Yahoo",         "%"),
-    "FINRA ATS dark pool share":     ("FINRA",         "%"),
-    # OSINT / Alt Data
-    "Baltic Dry Index (BDI)":        ("FRED",          "index"),
-    "Cushing crude inventory":       ("FRED",          "million bbls"),
-    "Withheld tax receipts WoW%":    ("Treasury",      "%"),
-    "Google Trends stress signal":   ("Google",        "z-score"),
-    "CFPB bank complaint surge":     ("CFPB",          "WoW%"),
-    "BTC perp funding rate":         ("Binance",       "bps ann."),
-    "Zillow rent vs CPI shelter lead": ("Zillow/FRED", "YoY %"),
-    "SEC going concern filings (30d)": ("EDGAR",       "count"),
-    "Auction tail (2Y/10Y/30Y)":         ("Treasury",    "bps"),
-    "Congressional trading clusters":    ("House/Senate", "count"),
-    "FINRA short ratio (S&P basket)":    ("FINRA",       "%"),
-    "Form 4 insider clusters":           ("EDGAR",       "count"),
-    "Power grid demand YoY (EIA)":    ("EIA",         "% YoY"),
-    "KCFSI (Kansas City FSI)":        ("FRED",        "index"),
-    "FDIC bank failures (90d)":       ("FDIC",        "count"),
-    "TSA throughput WoW%":            ("TSA",         "%"),
-    "Cuts priced in (3M)":            ("FRED",        "# cuts"),
-    "Bank stress proxy (XLF IV/RV)":  ("Yahoo+FRED",  "ratio/%"),
-    "Earnings revision breadth":      ("Yahoo",       "fraction"),
-    "Financial news sentiment (RSS)":        ("RSS/NLP",  "compound"),
-    "EDGAR going-concern entity surge":      ("EDGAR",    "entities"),
-}
-
-# ---------- Run lock ----------
-_LOCK_PATH = Path(os.path.dirname(os.path.abspath(__file__))) / ".run.lock"
-
-def _acquire_lock() -> bool:
-    try:
-        fd = os.open(str(_LOCK_PATH), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        with os.fdopen(fd, "w") as f:
-            f.write(str(os.getpid()))
-        return True
-    except FileExistsError:
-        try:
-            age = dt.datetime.now() - dt.datetime.fromtimestamp(_LOCK_PATH.stat().st_mtime)
-            if age.total_seconds() < 3600:
-                print(f"[WARN] Another run appears active (lock age {age.seconds}s). Aborting.")
-                return False
-            _LOCK_PATH.unlink(missing_ok=True)
-            return _acquire_lock()   # retry once after stale-lock removal
-        except Exception as exc:
-            print(f"[WARN] Lock check failed: {exc}")
-            return False
-
-def _release_lock() -> None:
-    _LOCK_PATH.unlink(missing_ok=True)
-
-# ---------- Parallel fetch infrastructure ----------
-import concurrent.futures as _cf
-
-_FETCH_WORKERS = int(os.environ.get("FETCH_WORKERS", "20"))
-
-# Each entry: (result_key, function_name).
-# Names are resolved at call time so monkeypatching in tests works correctly.
-_FETCH_PLAN: list[tuple[str, str]] = [
-    ("rrp",          "get_rrp_total_and_counterparties"),
-    ("sofr_effr",    "get_sofr_effr_spread_bps"),
-    ("srf",          "get_srf_usage_total"),
-    ("vix_futures",  "get_vix_futures_m1_m2"),
-    ("sec_lend",     "get_fed_securities_lending"),
-    ("sec_lend_ma",  "get_fed_securities_lending_ma30"),
-    ("pd_net",       "get_primary_dealer_net_ust"),
-    ("hy_oas",       "get_hy_oas"),
-    ("intraday",     "get_intraday_moves_tlt_tnx"),
-    ("micro",        "get_microstructure_flags"),
-    ("move",         "get_move_index"),
-    ("nfci",         "get_nfci"),
-    ("stlfsi",       "get_stlfsi"),
-    ("baa10y",       "get_baa10y_spread"),
-    ("usd_index",    "get_usd_index"),
-    ("jp10y",        "get_jp10y"),
-    ("usdjpy_spot",  "get_usdjpy"),
-    ("usdjpy_pct",   "get_usdjpy_daily_pct"),
-    ("us_jp_spread", "get_us10y_jp10y_spread_bps"),
-    ("tga",          "get_tga_balance"),
-    ("reserves",     "get_bank_reserves"),
-    ("obfr_effr",    "get_obfr_effr_spread_bps"),
-    ("ig_oas",       "get_ig_oas"),
-    ("cp_ted",       "get_cp_ted_spread_bps"),
-    ("s2s10s",       "get_2s10s_bps"),
-    ("s3m10y",       "get_3m10y_bps"),
-    ("real_yield",   "get_10y_real_yield"),
-    ("breakeven",    "get_10y_breakeven"),
-    ("mort_spread",  "get_mortgage_10y_spread_bps"),
-    ("vvix",         "get_vvix"),
-    ("skew",         "get_skew"),
-    ("vix_fe",       "get_vix_front_end"),
-    ("gold",         "get_gold"),
-    ("em_fx",        "get_em_fx_daily_pct"),
-    ("fed_bs",       "get_fed_bs_wow_delta"),
-    ("rrp_wow",      "get_rrp_wow_delta"),
-    ("tga_wow",      "get_tga_wow_delta"),
-    ("sofr90",       "get_sofr90_effr_spread_bps"),
-    ("breadth",      "get_equity_breadth"),
-    ("spy_pcr",      "get_spy_pcr"),
-    ("jgb_vel",      "get_jgb_10y_mom_bps"),
-    ("nikkei",       "get_nikkei_daily_pct"),
-    ("eurjpy",       "get_eurjpy_daily_pct"),
-    ("tga_daily",    "get_tga_daily"),
-    ("sofr_slope",   "get_sofr_policy_slope_bps"),
-    ("fedwatch",     "get_cme_fedwatch_net_cuts"),
-    ("cot",          "get_cot_positioning"),
-    ("auctions",     "get_treasury_auction_health"),
-    ("cliff",        "get_credit_cliff_metrics"),
-    ("ofr_fsi",      "get_ofr_fsi"),
-    ("anfci",        "get_anfci"),
-    ("claims",       "get_initial_claims"),
-    ("vrp",          "get_vol_risk_premium"),
-    ("skew_slope",   "get_skew_slope"),
-    ("cip",          "get_cip_proxy_bps"),
-    ("wti",          "get_wti_weekly_pct"),
-    ("cu_ratio",     "get_copper_gold_ratio"),
-    ("cu_1m",        "get_copper_gold_1m_pct"),
-    ("euro_hy",      "get_euro_hy_oas"),
-    ("emb_lqd",      "get_emb_lqd_spread"),
-    ("finra_ats",    "get_finra_ats_dark_pool_share"),
-    ("ust_fails",    "get_ust_repo_fails"),
-    ("otr_oftr",     "get_ontherun_offtherun_spread"),
-    ("sofr_vol",     "get_sofr_volume_b"),
-    ("sofr_bgcr",    "get_sofr_bgcr_tgcr"),
-    ("bdi",          "get_bdi"),
-    ("bdi_1m",       "get_bdi_1m_pct"),
-    ("cushing",      "get_cushing_inventory_mb"),
-    ("cushing_d",    "get_cushing_wow_delta"),
-    ("withholding",  "get_withholding_tax_wow_pct"),
-    ("gtrends",      "get_google_trends"),
-    ("cfpb",         "get_cfpb_wow_pct"),
-    ("btc_fund",     "get_btc_funding_rate_ann_bps"),
-    ("zori",         "get_zillow_rent_yoy"),
-    ("cpi_shelter",  "get_cpi_shelter_yoy"),
-    ("edgar_gc",     "get_edgar_going_concern"),
-    ("auction_tail", "get_auction_tail_bps"),
-    ("finra_short",  "get_finra_short_ratio"),
-    ("congress",     "get_congressional_trading_clusters"),
-    ("insider",      "get_insider_cluster_count"),
-    ("eia_grid",     "get_eia_grid_demand"),
-    ("kcfsi",        "get_kcfsi"),
-    ("fdic",         "get_fdic_failures_90d"),
-    ("tsa",          "get_tsa_throughput_wow_pct"),
-    ("cuts",         "get_cuts_priced_in"),
-    ("bank_stress",  "get_bank_stress_proxy"),
-    ("rev_breadth",  "get_earnings_revision_breadth"),
-    ("news_sent",    "get_financial_news_sentiment"),
-    ("edgar_aud",    "get_edgar_auditor_surge"),
-]
-
-import sys as _sys
-
-# ---------- Publication-aware fetch scheduling (P2-C) ----------
-# Minimum calendar days between re-fetches per result key.
-# 0 = always fetch (daily market data). 6 = weekly releases.
-_FETCH_CADENCE: dict[str, int] = {
-    "nfci":        6,   # FRED weekly
-    "stlfsi":      6,
-    "anfci":       6,
-    "ofr_fsi":     6,
-    "claims":      6,
-    "fed_bs":      6,   # H.4.1 weekly
-    "rrp_wow":     6,
-    "tga_wow":     6,
-    "reserves":    6,
-    "jgb_vel":     6,
-    "cot":         6,   # CFTC COT weekly
-    "cushing":     6,   # EIA weekly
-    "withholding": 6,   # Treasury weekly
-    "cliff":       6,   # FRED weekly (BBB OAS, CCC/BB, C&I)
-    "bank_stress": 6,
-}
-
-# Scalar result keys where the last DB value_num can substitute when within cadence.
-# Maps result_key → metric name in the observations table.
-_CADENCE_SCALAR_FALLBACK: dict[str, str] = {
-    "nfci":        "NFCI (financial conditions)",
-    "stlfsi":      "STLFSI4 (financial stress)",
-    "anfci":       "ANFCI (adj. fin. conditions)",
-    "ofr_fsi":     "OFR Financial Stress Index",
-    "reserves":    "Bank reserves (WRESBAL)",
-    "jgb_vel":     "JGB 10Y velocity (MoM bps)",
-    "withholding": "Withheld tax receipts WoW%",
-    "fed_bs":      "Fed balance sheet WoW delta",
-    "rrp_wow":     "RRP weekly velocity",
-    "tga_wow":     "TGA weekly velocity",
-}
-
-_FETCH_TS_PATH = Path(os.path.dirname(os.path.abspath(__file__))) / ".fetch_timestamps.json"
-
-def _load_fetch_ts() -> dict[str, str]:
-    try:
-        return _json.loads(_FETCH_TS_PATH.read_text(encoding="utf-8")) if _FETCH_TS_PATH.exists() else {}
-    except Exception:
-        return {}
-
-def _save_fetch_ts(ts: dict[str, str]) -> None:
-    try:
-        _FETCH_TS_PATH.write_text(_json.dumps(ts, indent=2), encoding="utf-8")
-    except Exception:
-        pass
-
-def _db_latest_scalar(metric_name: str) -> "float | None":
-    """Return the most recent value_num for metric_name from the observations table."""
-    try:
-        with db_connect() as _c:
-            row = _c.execute(
-                "SELECT o.value_num FROM observations o "
-                "JOIN metrics m ON o.metric_id = m.metric_id "
-                "JOIN runs r ON o.run_id = r.run_id "
-                "WHERE m.name = ? ORDER BY r.run_date DESC LIMIT 1",
-                (metric_name,),
-            ).fetchone()
-        return float(row[0]) if row and row[0] is not None else None
-    except Exception:
-        return None
+# METRIC_META    → _mw_meta.py (imported above)
+# Lock + fetch   → _mw_fetch.py (imported above)
 
 
-def _parallel_fetch() -> "tuple[dict, set[str]]":
-    """Run all get_* functions concurrently.
-
-    Returns (F, stale_from_cadence) where stale_from_cadence is the set of
-    metric names that used a DB fallback value instead of a live fetch.
-    Functions resolved by name at call time so monkeypatching in tests works.
-    """
-    _mod = _sys.modules[__name__]
-    ts       = _load_fetch_ts()
-    today    = _today()
-    today_iso = today.isoformat()
-
-    active_plan: list[tuple[str, str]] = []
-    skipped_keys: list[str] = []
-
-    for key, fn_name in _FETCH_PLAN:
-        cadence = _FETCH_CADENCE.get(key, 0)
-        if cadence > 0 and (last_iso := ts.get(key)):
-            if (today - dt.date.fromisoformat(last_iso)).days < cadence:
-                skipped_keys.append(key)
-                continue
-        active_plan.append((key, fn_name))
-
-    F: dict[str, Any] = {}
-    with _cf.ThreadPoolExecutor(max_workers=_FETCH_WORKERS, thread_name_prefix="mw_fetch") as ex:
-        futs = {ex.submit(getattr(_mod, fn_name)): key for key, fn_name in active_plan}
-        for fut in _cf.as_completed(futs):
-            key = futs[fut]
-            try:
-                result = fut.result()
-                F[key] = result
-                if result is not None:
-                    ts[key] = today_iso
-            except Exception as exc:
-                print(f"[fetch] {key} failed: {exc}")
-                F[key] = None
-
-    # Inject DB fallback for scalar within-cadence keys; others stay None
-    stale_from_cadence: set[str] = set()
-    for key in skipped_keys:
-        metric = _CADENCE_SCALAR_FALLBACK.get(key)
-        if metric:
-            F[key] = _db_latest_scalar(metric)
-            if F[key] is not None:
-                stale_from_cadence.add(metric)
-        else:
-            F[key] = None
-
-    if skipped_keys:
-        print(f"[fetch] {len(skipped_keys)} key(s) within cadence "
-              f"({len(stale_from_cadence)} DB fallback): {', '.join(sorted(skipped_keys))}")
-
-    _save_fetch_ts(ts)
-    return F, stale_from_cadence
 
 
 # ---------- Main ----------
@@ -397,7 +53,7 @@ def _run() -> dict:
     datestamp = _today().strftime("%Y%m%d")
     rows: list = []
 
-    F, _stale_from_cadence = _parallel_fetch()
+    F, _stale_from_cadence = parallel_fetch()
 
     # Set regime before scoring so _t_reg() picks the right thresholds.
     # high_rate when 3m10y is negative (inverted curve = tight-policy environment).
@@ -745,20 +401,28 @@ def _run() -> dict:
     # ---------- Persist to DB ----------
     db_init()
     con = db_connect()
+    _persist_errors: list[tuple[str, Exception]] = []
     try:
         run_id = db_get_or_create_run(con, _today())
         for _, r in df.iterrows():
-            src, unit = METRIC_META.get(r["Metric"], (None, None))
-            mv = MetricValue(
-                name=r["Metric"],
-                signal=r["Signal"],
-                detail=r["Details"] or "",
-                source=src,
-                unit=unit,
-                is_stale=r["Metric"] in fetchers._stale_metrics or r["Metric"] in _stale_from_cadence,
-                value_num=_VALUE_NUMS.get(r["Metric"]),
-            )
-            db_save_metric_value(con, run_id, mv)
+            try:
+                src, unit = METRIC_META.get(r["Metric"], (None, None))
+                mv = MetricValue(
+                    name=r["Metric"],
+                    signal=r["Signal"],
+                    detail=r["Details"] or "",
+                    source=src,
+                    unit=unit,
+                    is_stale=r["Metric"] in fetchers._stale_metrics or r["Metric"] in _stale_from_cadence,
+                    value_num=_VALUE_NUMS.get(r["Metric"]),
+                )
+                db_save_metric_value(con, run_id, mv)
+            except Exception as _mv_exc:
+                _persist_errors.append((r["Metric"], _mv_exc))
+                _log_fetch_error(f"DB:persist:{r['Metric']}", _mv_exc)
+        if _persist_errors:
+            print(f"[WARN] {len(_persist_errors)} metric(s) failed to persist: "
+                  f"{[m for m, _ in _persist_errors]}")
         db_finalize(con, run_id)
         _nr = int((df["Signal"] == "RED").sum())
         _na = int((df["Signal"] == "AMBER").sum())

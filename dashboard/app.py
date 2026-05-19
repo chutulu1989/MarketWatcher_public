@@ -74,7 +74,7 @@ if _APP_ROOT not in sys.path:
     sys.path.insert(0, _APP_ROOT)
 
 try:
-    from db import _scrub_secrets as _scrub_secrets_db
+    from db import scrub_secrets as _scrub_secrets_db
 except Exception:
     def _scrub_secrets_db(msg: str) -> str:  # type: ignore[misc]
         return msg
@@ -882,6 +882,7 @@ def render_refresh_bar(latest_date) -> None:
                     [sys.executable, script],
                     capture_output=True, text=True,
                     cwd=_APP_ROOT,
+                    timeout=300,
                 )
             if result.returncode == 0:
                 st.cache_data.clear()

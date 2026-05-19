@@ -223,8 +223,9 @@ class TestDbPersistence:
 class TestLockMechanism:
     def test_acquire_release_roundtrip(self, tmp_path, monkeypatch):
         """Acquire then release leaves no lock file."""
+        import _mw_fetch
         lock = tmp_path / ".run.lock"
-        monkeypatch.setattr(md, "_LOCK_PATH", lock)
+        monkeypatch.setattr(_mw_fetch, "_LOCK_PATH", lock)
         assert not lock.exists()
         assert md._acquire_lock()
         assert lock.exists()
@@ -233,8 +234,9 @@ class TestLockMechanism:
 
     def test_double_acquire_fails(self, tmp_path, monkeypatch, capsys):
         """A second _acquire_lock() returns False when lock is already held."""
+        import _mw_fetch
         lock = tmp_path / ".run.lock"
-        monkeypatch.setattr(md, "_LOCK_PATH", lock)
+        monkeypatch.setattr(_mw_fetch, "_LOCK_PATH", lock)
         assert md._acquire_lock()
         try:
             result = md._acquire_lock()
@@ -244,8 +246,9 @@ class TestLockMechanism:
 
     def test_lock_contains_pid(self, tmp_path, monkeypatch):
         """Lock file contains the current process PID."""
+        import _mw_fetch
         lock = tmp_path / ".run.lock"
-        monkeypatch.setattr(md, "_LOCK_PATH", lock)
+        monkeypatch.setattr(_mw_fetch, "_LOCK_PATH", lock)
         md._acquire_lock()
         try:
             pid = int(lock.read_text().strip())

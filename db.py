@@ -256,7 +256,7 @@ def db_finalize(con: sqlite3.Connection, run_id: int) -> None:
 
 _API_KEY_PAT = re.compile(r"([a-f0-9]{32,}|[A-Za-z0-9_\-]{20,})")
 
-def _scrub_secrets(msg: str) -> str:
+def scrub_secrets(msg: str) -> str:
     """Replace embedded API keys / tokens in error messages with [REDACTED]."""
     env_vals = {v for k, v in os.environ.items()
                 if any(kw in k for kw in ("KEY", "TOKEN", "SECRET", "PASS", "PASSWORD"))
@@ -264,6 +264,8 @@ def _scrub_secrets(msg: str) -> str:
     for val in env_vals:
         msg = msg.replace(val, "[REDACTED]")
     return msg
+
+_scrub_secrets = scrub_secrets  # backward-compat alias
 
 def _log_fetch_error(source: str, exc: Exception) -> None:
     """Record a fetch failure to fetch_errors + source_reliability. Never raises."""

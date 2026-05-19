@@ -35,21 +35,41 @@ _NITTER_INSTANCES = [
     "https://nitter.catsarch.com",
     "https://nitter.privacydev.net",
 ]
+_NITTER_EVICT_THRESHOLD = 5   # permanently skip instances at or above this fail count
+
+
+def _nitter_dead_instances() -> frozenset[str]:
+    """Return set of instances whose fail_count >= threshold (permanently evicted from rotation)."""
+    try:
+        with db_connect() as con:
+            rows = con.execute(
+                "SELECT instance FROM nitter_health WHERE fail_count >= ?",
+                (_NITTER_EVICT_THRESHOLD,),
+            ).fetchall()
+        return frozenset(r[0] for r in rows)
+    except Exception:
+        return frozenset()
 
 
 def _pick_nitter_instance() -> str:
-    """Return healthiest Nitter instance from nitter_health table; fall back to first in list."""
+    """Return healthiest live Nitter instance; skip permanently-dead ones."""
+    dead = _nitter_dead_instances()
     try:
         with db_connect() as con:
             row = con.execute(
-                "SELECT instance FROM nitter_health WHERE fail_count <= 5 "
-                "ORDER BY fail_count ASC, last_ok_at DESC LIMIT 1"
+                "SELECT instance FROM nitter_health WHERE fail_count < ? "
+                "ORDER BY fail_count ASC, last_ok_at DESC LIMIT 1",
+                (_NITTER_EVICT_THRESHOLD,),
             ).fetchone()
         if row:
             return row[0]
     except Exception:
         pass
-    return _NITTER_INSTANCES[0]
+    # Fall back to first instance not known-dead
+    for inst in _NITTER_INSTANCES:
+        if inst not in dead:
+            return inst
+    return _NITTER_INSTANCES[0]  # all evicted — last resort
 
 
 def _record_nitter_result(instance: str, ok: bool) -> None:
@@ -81,7 +101,8 @@ def _fetch_nitter_rss(username: str) -> List[Dict[str, str]]:
     except ImportError:
         return []
     preferred = _pick_nitter_instance()
-    ordered   = [preferred] + [b for b in _NITTER_INSTANCES if b != preferred]
+    dead      = _nitter_dead_instances()
+    ordered   = [preferred] + [b for b in _NITTER_INSTANCES if b != preferred and b not in dead]
     for base in ordered:
         try:
             r = _session.get(f"{base}/{username}/rss", timeout=10)

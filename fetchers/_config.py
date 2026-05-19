@@ -350,7 +350,10 @@ def load_osint_config() -> Dict[str, Any]:
 
 def save_osint_config(cfg: Dict[str, Any]) -> bool:
     try:
-        OSINT_CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        tmp = OSINT_CONFIG_PATH.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        import os as _os
+        _os.replace(str(tmp), str(OSINT_CONFIG_PATH))
         return True
     except Exception:
         return False

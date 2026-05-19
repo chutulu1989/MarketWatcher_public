@@ -70,6 +70,8 @@ def get_google_trends() -> Dict[str, Optional[float]]:
     if cached:
         return {k: cached.get(k) for k in out}
 
+    # Attempt live fetch; on total failure fall back to stale cache (up to 48h).
+    _pytrends_ok = False
     try:
         import time as _time
         import warnings
@@ -89,6 +91,7 @@ def get_google_trends() -> Dict[str, Optional[float]]:
                     if len(history) >= 4:
                         out[key] = _z_score(history[-1], history[:-1])
                     _time.sleep(2.5)
+                    _pytrends_ok = True
                     break
                 except Exception as exc:
                     exc_str = str(exc)
@@ -101,9 +104,27 @@ def get_google_trends() -> Dict[str, Optional[float]]:
                         break
     except Exception as exc:
         _log_fetch_error("GoogleTrends:pytrends_import_or_init", exc)
+
     non_null = sum(1 for v in out.values() if v is not None)
     if non_null >= len(active_terms) // 2:
         _save_gt_cache(out)
+        return out
+
+    # pytrends fully failed — try serving stale cache up to 48h old
+    try:
+        if _GT_CACHE_PATH.exists():
+            content = _GT_CACHE_PATH.read_bytes()
+            if _verify_cache(content, _GT_CACHE_PATH.with_suffix(".sig")):
+                raw   = json.loads(content)
+                age_h = (dt.datetime.now(dt.timezone.utc).timestamp() - raw.get("ts", 0)) / 3600
+                if age_h < 48:
+                    _stale_metrics.add("Google Trends stress signal")
+                    _log_fetch_error("GoogleTrends:stale_cache", ValueError(
+                        f"pytrends unavailable; serving {age_h:.1f}h-old cached values"))
+                    stale_data = {k: v for k, v in raw.items() if k != "ts"}
+                    return {k: stale_data.get(k) for k in out}
+    except Exception:
+        pass
     return out
 
 

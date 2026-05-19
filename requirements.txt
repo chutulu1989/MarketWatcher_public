@@ -1,37 +1,50 @@
-# MarketWatcher — runtime dependencies
-# Generated: 2026-05-18
-# Install: pip install -r requirements.txt
+# MarketWatcher — pinned runtime dependencies
+# Generated: 2026-05-19
+# Regenerate: pip freeze | grep -E "^(fredapi|yfinance|..." > requirements.txt
 
 # Core data pipeline
-pandas>=2.3.3
-numpy>=2.3.3
-requests>=2.32.5
-python-dotenv>=1.1.1
+pandas==2.3.3
+numpy==2.3.3
+requests==2.32.5
+python-dotenv==1.1.1
+urllib3==2.5.0
+certifi==2025.10.5
+charset-normalizer==3.4.3
+idna==3.11
 
 # Market data sources
-fredapi>=0.5.2
-yfinance>=0.2.66
-Nasdaq-Data-Link>=1.0.4
-pytrends>=4.9.2
+fredapi==0.5.2
+yfinance==0.2.66
+nasdaq-data-link==1.0.4
+pytrends==4.9.2
 
 # Dashboard
-streamlit>=1.50.0
-plotly>=6.3.1
+streamlit==1.50.0
+altair==5.5.0
+plotly==6.3.1
+pillow==11.3.0
+pyarrow==21.0.0
+pydantic==2.13.3
+rich==15.0.0
+click==8.3.0
+toml==0.10.2
+packaging==25.0
+attrs==25.4.0
 
 # NLP / sentiment
-vaderSentiment>=3.3.2
-transformers>=4.0.0      # optional — falls back to VADER if absent
+vaderSentiment==3.3.2
+transformers==5.8.0
+torch==2.11.0              # optional — falls back to VADER if absent
 
 # News / document parsing
-feedparser>=6.0.12
-pypdf>=6.10.2
-beautifulsoup4>=4.14.2
-lxml>=6.1.0
+feedparser==6.0.12
+beautifulsoup4==4.14.2
+lxml==6.1.0
 
 # Utilities
-PyYAML>=6.0.3
-websockets>=15.0.1
-scipy>=1.0.0             # optional — used for z-score helpers
+stem==1.8.2                # optional — Tor circuit control
+winotify>=1.1.0            # optional — Windows toast alerts; no pinned version (Windows only)
 
-# Alerts (Windows desktop notifications — optional)
-winotify>=1.1.0          # optional — Windows toast alerts; silently skipped if absent
+# Dev / test
+pytest==9.0.3
+coverage==7.14.0
