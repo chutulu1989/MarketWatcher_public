@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Optional, Dict, Any, List, Tuple
 from statistics import mean
 from db import Signal, max_level, bps, fmt_usd, _safe_float, _z_score
-from config import _t
+from config import _t, _t_reg
 
 __all__ = [
     "score_sofr_volume", "score_sofr_bgcr_spread", "score_bgcr_tgcr_spread",
@@ -83,9 +83,12 @@ def score_rrp(rrp_total: Optional[float], counterparties: Optional[float]) -> Si
     if rrp_total is None:
         return Signal("N/A", "RRP unavailable")
     cnt_txt = "n/a" if counterparties is None else f"{int(counterparties)}"
-    if rrp_total < 25e9:
-        return Signal("RED",   f"RRP {fmt_usd(rrp_total)} & low counterparties ({cnt_txt})")
-    if rrp_total < 75e9 and (counterparties is not None and counterparties <= 15):
+    red_floor  = _t_reg("rrp", "red_below_total_usd",    25e9)
+    amb_floor  = _t_reg("rrp", "amber_below_total_usd",  75e9)
+    amb_max_cp = _t_reg("rrp", "amber_max_counterparties", 15)
+    if rrp_total < red_floor:
+        return Signal("RED",   f"RRP {fmt_usd(rrp_total)} ({cnt_txt} counterparties)")
+    if rrp_total < amb_floor and (counterparties is not None and counterparties <= amb_max_cp):
         return Signal("AMBER", f"RRP {fmt_usd(rrp_total)}, counterparties {cnt_txt}")
     return     Signal("GREEN", f"RRP {fmt_usd(rrp_total)}, counterparties {cnt_txt}")
 
@@ -103,9 +106,9 @@ def score_move(val) -> Signal:
 def score_nfci(val: float | None) -> Signal:
     if val is None:
         return Signal("N/A", "NFCI unavailable")
-    if val > 0.5:
+    if val > _t_reg("nfci", "red_above", 0.5):
         return Signal("RED",   f"NFCI {val:+.2f} (tight conditions)")
-    if val > 0.0:
+    if val > _t_reg("nfci", "amber_above", 0.0):
         return Signal("AMBER", f"NFCI {val:+.2f} (slightly tight)")
     return     Signal("GREEN", f"NFCI {val:+.2f} (loose)")
 
@@ -438,11 +441,14 @@ def score_fed_bs_delta(delta: Optional[float]) -> Signal:
     """Fed balance sheet WoW change. Rapid contraction = reserve drain."""
     if delta is None:
         return Signal("N/A", "Fed balance sheet delta unavailable")
-    if delta < -200e9:
+    red_floor = _t_reg("fed_bs_delta", "red_below_usd",   -200e9)
+    amb_floor = _t_reg("fed_bs_delta", "amber_below_usd",  -50e9)
+    amb_inj   = _t_reg("fed_bs_delta", "amber_above_usd",  100e9)
+    if delta < red_floor:
         return Signal("RED",   f"Fed BS {fmt_usd(delta)}/wk (aggressive QT)")
-    if delta < -50e9:
+    if delta < amb_floor:
         return Signal("AMBER", f"Fed BS {fmt_usd(delta)}/wk (QT)")
-    if delta > 100e9:
+    if delta > amb_inj:
         return Signal("AMBER", f"Fed BS +{fmt_usd(abs(delta))}/wk (emergency injection?)")
     return Signal("GREEN", f"Fed BS {fmt_usd(delta)}/wk")
 

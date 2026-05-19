@@ -441,3 +441,40 @@ defi_tvl_wow_pct:
   red_below: -20
   amber_below: -10
   rationale: "DeFiLlama total TVL WoW%. Sharp decline = crypto market stress / leverage unwinding"
+
+# ── Regime-conditioned threshold overrides ─────────────────────────────────────
+# Active when 3m10y < 0 (inverted curve = tight-policy / high-rate environment).
+# _t_reg() in config.py checks this block before the flat normal thresholds above.
+# Rationale for each override is in the 'note' field.
+
+_regimes:
+
+  nfci:
+    high_rate:
+      red_above: 1.0
+      amber_above: 0.5
+      note: >
+        In a high-rate environment the Fed is deliberately tightening financial
+        conditions. NFCI 0.0-0.5 is POLICY, not stress. Only raise alarm at >0.5
+        (conditions clearly tighter than intended) or >1.0 (genuine distress).
+
+  rrp:
+    high_rate:
+      red_below_total_usd: 5_000_000_000
+      amber_below_total_usd: 25_000_000_000
+      amber_max_counterparties: 10
+      note: >
+        In QT regime, money market funds rotate from RRP to T-bills as rates
+        normalize. Draining to $0-50B is expected orderly behaviour. Only flag
+        RED if truly near-zero (<$5B) suggesting MMF capacity exhaustion, or
+        AMBER if <$25B with very few counterparties (<10) signalling stress.
+
+  fed_bs_delta:
+    high_rate:
+      red_below_usd: -300_000_000_000
+      amber_below_usd: -100_000_000_000
+      amber_above_usd: 100_000_000_000
+      note: >
+        Scheduled QT pace ~$60-95B/month (~$15-24B/week) means a -$50B week is
+        normal, not alarming. Raise AMBER floor to -$100B/wk; RED at -$300B/wk
+        (shock level, ~3x scheduled pace). Emergency injection threshold unchanged.

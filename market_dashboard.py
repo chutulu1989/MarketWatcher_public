@@ -14,6 +14,7 @@ import pandas as pd
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
 
 from typing import Any, Dict, Tuple
+import config as _config
 from alerts import dispatch_alerts
 from db import (
     DB_PATH, Signal, max_level, _today,
@@ -288,6 +289,10 @@ def _run() -> dict:
     rows: list = []
 
     F = _parallel_fetch()
+
+    # Set regime before scoring so _t_reg() picks the right thresholds.
+    # high_rate when 3m10y is negative (inverted curve = tight-policy environment).
+    _config.set_regime(F.get("s3m10y"))
 
     # ── helpers for safe dict access ──────────────────────────────────────────
     def _d(key: str, default: dict | None = None) -> dict:
