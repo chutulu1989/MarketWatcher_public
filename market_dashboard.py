@@ -285,7 +285,6 @@ def _parallel_fetch() -> dict:
 def _run() -> dict:
     _t0 = dt.datetime.now(dt.timezone.utc)
     datestamp = _today().strftime("%Y%m%d")
-    fetchers._stale_metrics.clear()
     rows: list = []
 
     F = _parallel_fetch()
@@ -612,6 +611,10 @@ def _run() -> dict:
         raise
     finally:
         con.close()
+
+    # Clear stale-metric flags after DB persist so is_stale checks above read
+    # this run's flags, not leftovers from the previous run.
+    fetchers._stale_metrics.clear()
 
     # ---------- Markdown report ----------
     level_order  = {"RED": 3, "AMBER": 2, "GREEN": 1, "N/A": 0}
