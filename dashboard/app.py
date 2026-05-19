@@ -943,7 +943,7 @@ def _market_clock_html() -> str:
             border-top:1px solid {OB['border']};padding:10px 12px 8px;margin:0 -1rem;">
   <div style="font-size:7.5px;color:{OB['text_dim']};letter-spacing:.22em;
               margin-bottom:6px;">NYSE MARKET CLOCK</div>
-  <div style="font-size:18px;font-weight:700;color:{OB['text_fg']};
+  <div style="font-size:18px;font-weight:700;color:{OB['text']};
               letter-spacing:.06em;line-height:1;">{now.strftime("%H:%M")} ET</div>
   <div style="font-size:9px;color:{OB['text_dim']};margin-top:1px;">
     {now.strftime("%a, %d %b %Y")}</div>
