@@ -198,9 +198,7 @@ CATEGORIES = {
         "Equity breadth (RSP/SPY & IWM/SPY)", "SPY put/call ratio",
     ],
     "MACRO INDICES": [
-        "NFCI (financial conditions)", "STLFSI4 (financial stress)",
-        "OFR Financial Stress Index", "ANFCI (adj. fin. conditions)",
-        "KCFSI (Kansas City FSI)", "TSA throughput WoW%",
+        "NFCI (financial conditions)",
         "Earnings revision breadth",
     ],
     "COMMODITIES": [
@@ -208,8 +206,8 @@ CATEGORIES = {
         "Copper/Gold ratio", "EM FX stress (TRY/BRL)",
     ],
     "FED / LIQUIDITY": [
-        "Fed balance sheet WoW delta", "RRP weekly velocity",
-        "TGA weekly velocity", "TGA balance (daily)",
+        "Fed balance sheet WoW delta",
+        "TGA balance (daily)",
         "Fed securities lending",
     ],
     "TSY INTERNALS": [
@@ -227,7 +225,6 @@ CATEGORIES = {
         "EMB–LQD 1M return spread",
         "CIP deviation (USD/JPY)",
         "Initial jobless claims",
-        "Power grid demand YoY (EIA)",
     ],
     "OSINT / ALT DATA": [
         "Financial news sentiment (RSS)",
@@ -235,30 +232,34 @@ CATEGORIES = {
         "Baltic Dry Index (BDI)",
         "Cushing crude inventory",
         "Withheld tax receipts WoW%",
-        "Google Trends stress signal",
-        "CFPB bank complaint surge",
-        "BTC perp funding rate",
-        "Zillow rent vs CPI shelter lead",
         "SEC going concern filings (30d)",
-        "FINRA short ratio (S&P basket)",
-        "GME FTD daily",
     ],
-    "INSIDER / FLOW": [
+    "CONTEXT SIGNALS": [
         "Congressional trading clusters",
         "Form 4 insider clusters",
-        "RC/DFV/Burry tweet watch",
-        "StockTwits GME bullish%",
-        "GitHub GME commits (30d)",
     ],
 }
 
 # ── Permanent data-gap stubs (always N/A — no free public source) ─────────────
-# Cross-currency basis requires Bloomberg/Refinitiv — no free equivalent exists.
 KNOWN_STUBS: frozenset[str] = frozenset({
-    "Cross-currency basis",
+    "Cross-currency basis",      # requires Bloomberg/Refinitiv
+    "FINRA ATS dark pool share", # requires FINRA paid feed
+    "Primary dealer net UST",    # NY Fed PD stats — intermittently available
+})
+
+# ── Display-only metrics — shown on grid but excluded from composite score ─────
+# These are context signals or noisy indicators; their signal level is informational
+# only and should not move the aggregate stress index.
+COMPOSITE_EXCLUDED: frozenset[str] = frozenset({
+    "Financial news sentiment (RSS)",   # NLP quality varies; display-only
+    "Withheld tax receipts WoW%",       # macro economic; not market stress
+    "Congressional trading clusters",   # context signal — lagged, display-only
+    "Form 4 insider clusters",          # context signal — lagged, display-only
 })
 
 # ── Category weights for factor-weighted composite score ──────────────────────
+# CONTEXT SIGNALS has weight 0 — metrics are COMPOSITE_EXCLUDED; listed here for
+# completeness so any uncategorised future additions default to 1.0 not 0.
 CATEGORY_WEIGHTS: dict[str, float] = {
     "FUNDING PLUMBING":    3.0,
     "CREDIT / SPREADS":    3.0,
@@ -273,7 +274,7 @@ CATEGORY_WEIGHTS: dict[str, float] = {
     "COMMODITIES":         1.5,
     "ADVANCED":            1.0,
     "OSINT / ALT DATA":    0.3,
-    "INSIDER / FLOW":      1.5,
+    "CONTEXT SIGNALS":     0.0,
 }
 
 # ── Expected max data age per metric type (days) ──────────────────────────────
@@ -321,10 +322,8 @@ METRIC_STALENESS: dict[str, int] = {
     "Bee colony loss (USDA NASS)":       365,
     "KCFSI (Kansas City FSI)":           30,
     "FDIC bank failures (90d)":          1,
-    "StockTwits GME bullish%":           1,
     "Financial news sentiment (RSS)":        1,
     "TSA throughput WoW%":               7,
-    "GitHub GME commits (30d)":          7,
 }
 
 # ── SEC filing registry ───────────────────────────────────────────────────────
@@ -1170,8 +1169,10 @@ def _compute_score_history(all_df) -> dict:
         total_w = total_s = 0.0
         for cat, metrics in CATEGORIES.items():
             w = CATEGORY_WEIGHTS.get(cat, 1.0)
+            if w == 0.0:
+                continue
             for m in metrics:
-                if m in KNOWN_STUBS:
+                if m in KNOWN_STUBS or m in COMPOSITE_EXCLUDED:
                     continue
                 total_w += w
                 total_s += w * sig_pts.get(lk.get(m, "N/A"), 0)
@@ -1187,7 +1188,7 @@ def _compute_category_scores(latest_df) -> dict:
     for cat, metrics in CATEGORIES.items():
         pts = cnt = 0
         for m in metrics:
-            if m in KNOWN_STUBS:
+            if m in KNOWN_STUBS or m in COMPOSITE_EXCLUDED:
                 continue
             pts += sig_pts.get(lk.get(m, "N/A"), 0)
             cnt += 1
@@ -1227,7 +1228,7 @@ def _compute_osint_market_divergence(
     rank = SIG_RANK
     market_cats = {"FUNDING PLUMBING", "CREDIT / SPREADS", "RATES / YIELD CURVE",
                    "VOLATILITY / TAIL", "JPY / CARRY", "EQUITY BREADTH"}
-    osint_cats  = {"OSINT / ALT DATA", "ADVANCED", "INSIDER / FLOW"}
+    osint_cats  = {"OSINT / ALT DATA", "ADVANCED", "CONTEXT SIGNALS"}
 
     def cat_avg(cats):
         scores = [rank.get(lk.get(m, "N/A"), 0)
@@ -1450,6 +1451,24 @@ def render_category_grid(latest_df, deltas: dict | None = None, streaks: dict | 
                 )
                 continue
 
+            if m in COMPOSITE_EXCLUDED:
+                sig_c = SIG_COLOR.get(sig, OB["na"])
+                rows += (
+                    f'<div style="display:flex;justify-content:space-between;align-items:center;'
+                    f'padding:3px 0;border-bottom:1px solid {OB["border"]}22;opacity:0.75;"'
+                    f' title="{det}">'
+                    f'<span style="font-family:Roboto Mono,monospace;font-size:8.5px;font-style:italic;'
+                    f'color:{OB["text_dim"]};overflow:hidden;white-space:nowrap;'
+                    f'text-overflow:ellipsis;max-width:140px;">{short}</span>'
+                    f'<span style="display:flex;align-items:center;gap:3px;">'
+                    f'{badge(sig)}'
+                    f'<span style="font-family:Roboto Mono,monospace;font-size:6.5px;'
+                    f'color:{OB["text_dim"]};letter-spacing:.08em;opacity:0.7;">ctx</span>'
+                    f'</span>'
+                    f'</div>'
+                )
+                continue
+
             delta = deltas.get(m, "")
             if delta == "↑":
                 delta_html = f'<span style="color:{OB["red"]};font-size:9px;font-weight:700;">&thinsp;↑</span>'
@@ -1574,8 +1593,10 @@ def compute_weighted_score(latest_df, lookup: dict) -> int:
     total_s = 0.0
     for cat, metrics in CATEGORIES.items():
         w = CATEGORY_WEIGHTS.get(cat, 1.0)
+        if w == 0.0:
+            continue
         for m in metrics:
-            if m in KNOWN_STUBS:
+            if m in KNOWN_STUBS or m in COMPOSITE_EXCLUDED:
                 continue
             total_w += w
             total_s += w * sig_pts.get(get_signal(m, lookup), 0)

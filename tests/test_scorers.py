@@ -1336,8 +1336,8 @@ class TestScoreMicrostructure:
     def test_na_none_fields(self):
         assert _is_na(score_microstructure({"odd_closes": None, "dark_pool_premium": None}))
 
-    def test_green_stub(self):
-        assert _is_green(score_microstructure({"odd_closes": 100, "dark_pool_premium": 0.5}))
+    def test_na_with_data(self):
+        assert _is_na(score_microstructure({"odd_closes": 100, "dark_pool_premium": 0.5}))
 
 
 # ── score_equity_breadth ──────────────────────────────────────────────────────

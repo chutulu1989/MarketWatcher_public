@@ -128,20 +128,15 @@ METRIC_META: Dict[str, Tuple[str, str]] = {
     "Congressional trading clusters":    ("House/Senate", "count"),
     "FINRA short ratio (S&P basket)":    ("FINRA",       "%"),
     "Form 4 insider clusters":           ("EDGAR",       "count"),
-    "RC/DFV/Burry tweet watch":       ("Nitter/RSS",  "posts/24h"),
     "Power grid demand YoY (EIA)":    ("EIA",         "% YoY"),
     "KCFSI (Kansas City FSI)":        ("FRED",        "index"),
     "FDIC bank failures (90d)":       ("FDIC",        "count"),
-    "StockTwits GME bullish%":        ("StockTwits",  "%"),
     "TSA throughput WoW%":            ("TSA",         "%"),
-    "GitHub GME commits (30d)":       ("GitHub",      "count"),
     "Cuts priced in (3M)":            ("FRED",        "# cuts"),
     "Bank stress proxy (XLF IV/RV)":  ("Yahoo+FRED",  "ratio/%"),
     "Earnings revision breadth":      ("Yahoo",       "fraction"),
     "Financial news sentiment (RSS)":        ("RSS/NLP",  "compound"),
     "EDGAR going-concern entity surge":      ("EDGAR",    "entities"),
-    # GME FTD — SEC semi-monthly fails-to-deliver
-    "GME FTD daily":                         ("SEC",      "shares"),
 }
 
 # ---------- Run lock ----------
@@ -255,14 +250,10 @@ _FETCH_PLAN: list[tuple[str, str]] = [
     ("finra_short",  "get_finra_short_ratio"),
     ("congress",     "get_congressional_trading_clusters"),
     ("insider",      "get_insider_cluster_count"),
-    ("twitter",      "get_twitter_watch_posts"),
     ("eia_grid",     "get_eia_grid_demand"),
     ("kcfsi",        "get_kcfsi"),
     ("fdic",         "get_fdic_failures_90d"),
-    ("stocktwits",   "get_stocktwits_gme_sentiment"),
     ("tsa",          "get_tsa_throughput_wow_pct"),
-    ("github_gme",   "get_github_gme_commits"),
-    ("gme_ftd",      "get_gme_ftd"),
     ("cuts",         "get_cuts_priced_in"),
     ("bank_stress",  "get_bank_stress_proxy"),
     ("rev_breadth",  "get_earnings_revision_breadth"),
@@ -565,9 +556,6 @@ def _run() -> dict:
     sig = score_insider_clusters(_d("insider"))
     rows.append(["Form 4 insider clusters", sig.level, sig.detail])
 
-    sig = score_twitter_watch(_d("twitter"))
-    rows.append(["RC/DFV/Burry tweet watch", sig.level, sig.detail])
-
     sig = score_grid_demand(_d("eia_grid"))
     rows.append(["Power grid demand YoY (EIA)", sig.level, sig.detail])
 
@@ -577,17 +565,8 @@ def _run() -> dict:
     sig = score_fdic_failures(_v("fdic"))
     rows.append(["FDIC bank failures (90d)", sig.level, sig.detail])
 
-    sig = score_stocktwits_gme(_v("stocktwits"))
-    rows.append(["StockTwits GME bullish%", sig.level, sig.detail])
-
     sig = score_tsa_throughput(_v("tsa"))
     rows.append(["TSA throughput WoW%", sig.level, sig.detail])
-
-    sig = score_github_gme(_v("github_gme"))
-    rows.append(["GitHub GME commits (30d)", sig.level, sig.detail])
-
-    sig = score_gme_ftd(_d("gme_ftd"))
-    rows.append(["GME FTD daily", sig.level, sig.detail])
 
     sig = score_cuts_priced_in(_v("cuts"))
     rows.append(["Cuts priced in (3M)", sig.level, sig.detail])
