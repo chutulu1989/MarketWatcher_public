@@ -190,9 +190,10 @@ def db_save_observation(con: sqlite3.Connection, run_id: int,
                         metric_name: str, signal: str, details: Optional[str],
                         source: Optional[str] = None, unit: Optional[str] = None,
                         description: Optional[str] = None,
-                        is_stale: bool = False) -> None:
+                        is_stale: bool = False,
+                        value_num: Optional[float] = None) -> None:
     metric_id = db_get_metric_id(con, metric_name, unit, description)
-    val_num   = extract_first_number(details)
+    val_num   = value_num if value_num is not None else extract_first_number(details)
     val_text  = details if val_num is None else None
     con.execute("""
         INSERT INTO observations (run_id, metric_id, signal, value_num, value_text, details, source, is_stale)

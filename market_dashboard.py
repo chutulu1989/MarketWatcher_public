@@ -593,6 +593,41 @@ def _run() -> dict:
     csv_path = os.path.join(DATA_DIR, f"{datestamp}_market_snapshot.csv")
     df.to_csv(csv_path, index=False)
 
+    # ---------- Explicit numeric values for core metrics ----------
+    # Avoids extract_first_number() regex on formatted detail strings.
+    # Only the canonical scalar matters; complex dict results keep fallback.
+    _rrp = F.get("rrp") or {}
+    _vxc = F.get("vix_futures") or {}
+    _gld = F.get("gold") or {}
+    _gcr = F.get("sofr_bgcr") or {}
+    _VALUE_NUMS: dict[str, float | None] = {
+        "RRP total & counterparties":         _rrp.get("rrp_total"),
+        "SOFR – EFFR spread":                 F.get("sofr_effr"),
+        "VIX curve (M1 vs M2)":              _vxc.get("m1"),
+        "HY OAS":                             F.get("hy_oas"),
+        "MOVE (Treasury volatility)":         F.get("move"),
+        "NFCI (financial conditions)":        F.get("nfci"),
+        "2s10s yield curve":                  F.get("s2s10s"),
+        "3m10y yield curve":                  F.get("s3m10y"),
+        "10Y TIPS real yield":                F.get("real_yield"),
+        "10Y breakeven inflation":            F.get("breakeven"),
+        "USD/JPY (carry proxy)":              F.get("usdjpy_spot"),
+        "Bank reserves (WRESBAL)":            F.get("reserves"),
+        "TGA balance":                        F.get("tga"),
+        "Fed balance sheet WoW delta":        F.get("fed_bs"),
+        "Gold vs real yields":               _gld.get("price"),
+        "UST repo fails":                     F.get("ust_fails"),
+        "IG OAS (BAMLC0A0CM)":               F.get("ig_oas"),
+        "Baa–10Y spread (credit risk)":       F.get("baa10y"),
+        "CP–T-bill spread (TED proxy)":       F.get("cp_ted"),
+        "30Y Mortgage–10Y spread":            F.get("mort_spread"),
+        "VVIX (vol-of-VIX)":                 F.get("vvix"),
+        "SOFR daily volume":                  F.get("sofr_vol"),
+        "SOFR–BGCR spread":                  round((float(_gcr["sofr"]) - float(_gcr["bgcr"])) * 100, 2)
+                                             if _gcr.get("sofr") is not None and _gcr.get("bgcr") is not None
+                                             else None,
+    }
+
     # ---------- Persist to DB ----------
     db_init()
     con = db_connect()
@@ -604,6 +639,7 @@ def _run() -> dict:
                 con, run_id, r["Metric"], r["Signal"], r["Details"],
                 source=src, unit=unit,
                 is_stale=r["Metric"] in fetchers._stale_metrics,
+                value_num=_VALUE_NUMS.get(r["Metric"]),
             )
         db_finalize(con, run_id)
     except Exception:
@@ -665,6 +701,29 @@ def _run() -> dict:
     with open(_heartbeat, "w", encoding="utf-8") as _f:
         json.dump(_run_meta, _f, indent=2)
     print(f"Run log: {_log_path} ({_duration:.1f}s)")
+
+    # P1-E: N/A rate alarm — warn operator when data coverage degrades.
+    _na_total = _run_meta["metrics_na"]
+    _na_pct   = _na_total / max(_run_meta["metrics_total"], 1)
+    if _na_pct > 0.30:
+        _warn = (
+            f"[WARN] HIGH N/A RATE: {_na_total}/{_run_meta['metrics_total']} metrics "
+            f"({_na_pct:.0%}) returned N/A — check API keys and data sources."
+        )
+        print(_warn)
+        try:
+            from winotify import Notification, audio
+            n = Notification(
+                app_id="MarketWatcher",
+                title="DATA COVERAGE DEGRADED",
+                msg=f"{_na_pct:.0%} N/A ({_na_total} metrics) — check API keys",
+                duration="long",
+            )
+            n.set_audio(audio.Default, loop=False)
+            n.show()
+        except Exception:
+            pass
+
     return _run_meta
 
 def main() -> None:
