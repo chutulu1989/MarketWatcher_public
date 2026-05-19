@@ -8,6 +8,7 @@ Scoring:        scorers.py
 DB / utilities: db.py
 """
 from __future__ import annotations
+import json as _json
 import os, sys, datetime as dt
 from pathlib import Path
 import pandas as pd
@@ -265,21 +266,126 @@ _FETCH_PLAN: list[tuple[str, str]] = [
 
 import sys as _sys
 
-def _parallel_fetch() -> dict:
-    """Run all get_* functions concurrently; return {key: result} dict.
-    Functions are resolved by name so monkeypatching in tests is respected."""
+# ---------- Publication-aware fetch scheduling (P2-C) ----------
+# Minimum calendar days between re-fetches per result key.
+# 0 = always fetch (daily market data). 6 = weekly releases.
+_FETCH_CADENCE: dict[str, int] = {
+    "nfci":        6,   # FRED weekly
+    "stlfsi":      6,
+    "anfci":       6,
+    "ofr_fsi":     6,
+    "claims":      6,
+    "fed_bs":      6,   # H.4.1 weekly
+    "rrp_wow":     6,
+    "tga_wow":     6,
+    "reserves":    6,
+    "jgb_vel":     6,
+    "cot":         6,   # CFTC COT weekly
+    "cushing":     6,   # EIA weekly
+    "withholding": 6,   # Treasury weekly
+    "cliff":       6,   # FRED weekly (BBB OAS, CCC/BB, C&I)
+    "bank_stress": 6,
+}
+
+# Scalar result keys where the last DB value_num can substitute when within cadence.
+# Maps result_key → metric name in the observations table.
+_CADENCE_SCALAR_FALLBACK: dict[str, str] = {
+    "nfci":        "NFCI (financial conditions)",
+    "stlfsi":      "STLFSI4 (financial stress)",
+    "anfci":       "ANFCI (adj. fin. conditions)",
+    "ofr_fsi":     "OFR Financial Stress Index",
+    "reserves":    "Bank reserves (WRESBAL)",
+    "jgb_vel":     "JGB 10Y velocity (MoM bps)",
+    "withholding": "Withheld tax receipts WoW%",
+    "fed_bs":      "Fed balance sheet WoW delta",
+    "rrp_wow":     "RRP weekly velocity",
+    "tga_wow":     "TGA weekly velocity",
+}
+
+_FETCH_TS_PATH = Path(os.path.dirname(os.path.abspath(__file__))) / ".fetch_timestamps.json"
+
+def _load_fetch_ts() -> dict[str, str]:
+    try:
+        return _json.loads(_FETCH_TS_PATH.read_text(encoding="utf-8")) if _FETCH_TS_PATH.exists() else {}
+    except Exception:
+        return {}
+
+def _save_fetch_ts(ts: dict[str, str]) -> None:
+    try:
+        _FETCH_TS_PATH.write_text(_json.dumps(ts, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+def _db_latest_scalar(metric_name: str) -> "float | None":
+    """Return the most recent value_num for metric_name from the observations table."""
+    try:
+        with db_connect() as _c:
+            row = _c.execute(
+                "SELECT o.value_num FROM observations o "
+                "JOIN metrics m ON o.metric_id = m.metric_id "
+                "JOIN runs r ON o.run_id = r.run_id "
+                "WHERE m.name = ? ORDER BY r.run_date DESC LIMIT 1",
+                (metric_name,),
+            ).fetchone()
+        return float(row[0]) if row and row[0] is not None else None
+    except Exception:
+        return None
+
+
+def _parallel_fetch() -> "tuple[dict, set[str]]":
+    """Run all get_* functions concurrently.
+
+    Returns (F, stale_from_cadence) where stale_from_cadence is the set of
+    metric names that used a DB fallback value instead of a live fetch.
+    Functions resolved by name at call time so monkeypatching in tests works.
+    """
     _mod = _sys.modules[__name__]
+    ts       = _load_fetch_ts()
+    today    = _today()
+    today_iso = today.isoformat()
+
+    active_plan: list[tuple[str, str]] = []
+    skipped_keys: list[str] = []
+
+    for key, fn_name in _FETCH_PLAN:
+        cadence = _FETCH_CADENCE.get(key, 0)
+        if cadence > 0 and (last_iso := ts.get(key)):
+            if (today - dt.date.fromisoformat(last_iso)).days < cadence:
+                skipped_keys.append(key)
+                continue
+        active_plan.append((key, fn_name))
+
     F: dict[str, Any] = {}
     with _cf.ThreadPoolExecutor(max_workers=_FETCH_WORKERS, thread_name_prefix="mw_fetch") as ex:
-        futs = {ex.submit(getattr(_mod, fn_name)): key for key, fn_name in _FETCH_PLAN}
+        futs = {ex.submit(getattr(_mod, fn_name)): key for key, fn_name in active_plan}
         for fut in _cf.as_completed(futs):
             key = futs[fut]
             try:
-                F[key] = fut.result()
+                result = fut.result()
+                F[key] = result
+                if result is not None:
+                    ts[key] = today_iso
             except Exception as exc:
                 print(f"[fetch] {key} failed: {exc}")
                 F[key] = None
-    return F
+
+    # Inject DB fallback for scalar within-cadence keys; others stay None
+    stale_from_cadence: set[str] = set()
+    for key in skipped_keys:
+        metric = _CADENCE_SCALAR_FALLBACK.get(key)
+        if metric:
+            F[key] = _db_latest_scalar(metric)
+            if F[key] is not None:
+                stale_from_cadence.add(metric)
+        else:
+            F[key] = None
+
+    if skipped_keys:
+        print(f"[fetch] {len(skipped_keys)} key(s) within cadence "
+              f"({len(stale_from_cadence)} DB fallback): {', '.join(sorted(skipped_keys))}")
+
+    _save_fetch_ts(ts)
+    return F, stale_from_cadence
 
 
 # ---------- Main ----------
@@ -288,7 +394,7 @@ def _run() -> dict:
     datestamp = _today().strftime("%Y%m%d")
     rows: list = []
 
-    F = _parallel_fetch()
+    F, _stale_from_cadence = _parallel_fetch()
 
     # Set regime before scoring so _t_reg() picks the right thresholds.
     # high_rate when 3m10y is negative (inverted curve = tight-policy environment).
@@ -639,7 +745,7 @@ def _run() -> dict:
             db_save_observation(
                 con, run_id, r["Metric"], r["Signal"], r["Details"],
                 source=src, unit=unit,
-                is_stale=r["Metric"] in fetchers._stale_metrics,
+                is_stale=r["Metric"] in fetchers._stale_metrics or r["Metric"] in _stale_from_cadence,
                 value_num=_VALUE_NUMS.get(r["Metric"]),
             )
         db_finalize(con, run_id)
