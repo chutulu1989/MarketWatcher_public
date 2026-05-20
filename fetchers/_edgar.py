@@ -324,24 +324,37 @@ def _edgar_gc_count(start_date: str, end_date: str) -> Optional[int]:
 
 
 def get_edgar_going_concern() -> Dict[str, Optional[float]]:
-    """30-day count + prior-year same window (YoY) + 12-month average for z-score baseline."""
-    end       = _today().isoformat()
-    start     = (_today() - dt.timedelta(days=30)).isoformat()
-    count_30d = _edgar_gc_count(start, end)
-    time.sleep(0.5)
-    py_end   = (_today() - dt.timedelta(days=365)).isoformat()
-    py_start = (_today() - dt.timedelta(days=395)).isoformat()
-    count_prior_year = _edgar_gc_count(py_start, py_end)
-    time.sleep(0.5)
-    monthly = []
-    for i in range(2, 14):
-        m_end   = (_today() - dt.timedelta(days=30 * (i - 1))).isoformat()
-        m_start = (_today() - dt.timedelta(days=30 * i)).isoformat()
-        c = _edgar_gc_count(m_start, m_end)
-        if c is not None:
-            monthly.append(c)
-        time.sleep(0.5)
-    avg_12m = (sum(monthly) / len(monthly)) if monthly else None
+    """30-day count + prior-year same window (YoY) + 12-month average for z-score baseline.
+
+    All 14 EDGAR EFTS calls run concurrently (4 workers) to avoid 7+ seconds
+    of sequential sleeps on every scan.  cadenced to 3 days in _FETCH_CADENCE.
+    """
+    import concurrent.futures as _cf2
+
+    today = _today()
+    end   = today.isoformat()
+    start = (today - dt.timedelta(days=30)).isoformat()
+
+    py_end   = (today - dt.timedelta(days=365)).isoformat()
+    py_start = (today - dt.timedelta(days=395)).isoformat()
+
+    monthly_windows = [
+        ((today - dt.timedelta(days=30 * i)).isoformat(),
+         (today - dt.timedelta(days=30 * (i - 1))).isoformat())
+        for i in range(2, 14)
+    ]
+
+    tasks: list[tuple[str, str]] = [(start, end), (py_start, py_end)] + monthly_windows
+
+    # 4 workers keeps EDGAR EFTS comfortable; HTTP_TIMEOUT caps each call at 12s
+    with _cf2.ThreadPoolExecutor(max_workers=4, thread_name_prefix="edgar_gc") as ex:
+        futures = [ex.submit(_edgar_gc_count, s, e) for s, e in tasks]
+        results = [f.result() for f in futures]
+
+    count_30d        = results[0]
+    count_prior_year = results[1]
+    monthly          = [c for c in results[2:] if c is not None]
+    avg_12m          = (sum(monthly) / len(monthly)) if monthly else None
     return {"count_30d": count_30d, "avg_12m": avg_12m, "count_prior_year": count_prior_year}
 
 

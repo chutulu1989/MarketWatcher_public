@@ -30,6 +30,15 @@ if _unknown_fetchers:
 _LOCK_PATH = Path(os.path.dirname(os.path.abspath(__file__))) / ".run.lock"
 
 
+def _pid_alive(pid: int) -> bool:
+    """Return True if PID is still an active OS process."""
+    try:
+        os.kill(pid, 0)   # signal 0 = existence check, no actual signal
+        return True
+    except (OSError, ProcessLookupError):
+        return False
+
+
 def _acquire_lock() -> bool:
     try:
         fd = os.open(str(_LOCK_PATH), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -38,10 +47,14 @@ def _acquire_lock() -> bool:
         return True
     except FileExistsError:
         try:
-            age = dt.datetime.now() - dt.datetime.fromtimestamp(_LOCK_PATH.stat().st_mtime)
-            if age.total_seconds() < 3600:
-                print(f"[WARN] Another run appears active (lock age {age.seconds}s). Aborting.")
+            lock_pid_str = _LOCK_PATH.read_text().strip()
+            lock_pid     = int(lock_pid_str) if lock_pid_str.isdigit() else 0
+            age          = dt.datetime.now() - dt.datetime.fromtimestamp(_LOCK_PATH.stat().st_mtime)
+            if lock_pid and _pid_alive(lock_pid) and age.total_seconds() < 3600:
+                print(f"[WARN] Another run is active (PID {lock_pid}, age {age.seconds}s). Aborting.")
                 return False
+            # PID is dead or lock is very old — stale lock, clear and retry
+            print(f"[INFO] Clearing stale lock (PID {lock_pid} dead, age {int(age.total_seconds())}s).")
             _LOCK_PATH.unlink(missing_ok=True)
             return _acquire_lock()
         except Exception as exc:

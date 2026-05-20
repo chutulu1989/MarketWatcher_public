@@ -231,7 +231,8 @@ _FETCH_PLAN: List[Tuple[str, str]] = [
 
 # Minimum calendar days between re-fetches per result key (0 = always fetch).
 _FETCH_CADENCE: Dict[str, int] = {
-    "nfci":        6,   # FRED weekly
+    # ── FRED weekly series ──────────────────────────────────────────
+    "nfci":        6,
     "stlfsi":      6,
     "anfci":       6,
     "ofr_fsi":     6,
@@ -246,6 +247,18 @@ _FETCH_CADENCE: Dict[str, int] = {
     "withholding": 6,   # Treasury weekly
     "cliff":       6,   # FRED weekly (BBB OAS, CCC/BB, C&I)
     "bank_stress": 6,
+    # ── Slow/multi-call fetchers — throttle to avoid long scan times ─
+    "edgar_gc":    3,   # 14 sequential EDGAR EFTS calls; data moves slowly
+    "edgar_aud":   7,   # auditor-change data is weekly at best
+    "congress":    7,   # Capitol Trades publishes ~weekly
+    "insider":     3,   # Form 4 cluster scan; SEC updates every few days
+    "gtrends":     1,   # Google Trends; pytrends sleeps 2.5 s/term + 429 backoff
+    "cfpb":        7,   # CFPB complaint database updates weekly
+    "fdic":        7,   # FDIC bank failures rarely change day-to-day
+    "tsa":         1,   # TSA publishes daily but one fetch/day is enough
+    "news_sent":   0,   # RSS sentiment: fast, keep daily
+    "bee":         7,   # USDA NASS annual/semi-annual data
+    "underwear":   7,   # Yahoo quarterly earnings cycle
 }
 
 # Scalar result keys where the last DB value_num can substitute when within cadence.
