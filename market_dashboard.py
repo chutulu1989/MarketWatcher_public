@@ -15,7 +15,7 @@ import pandas as pd
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
 
 
-import config as _config
+import thresholds as _config
 from alerts import dispatch_alerts
 from db import (
     DB_PATH, Signal, max_level, _today,
@@ -37,9 +37,37 @@ from fetchers import (
     score_edgar_auditor_surge,
     score_financial_news_sentiment,
 )
-from scorers import *                      # all pure score_* functions
+from scorers import (                       # all pure score_* functions
+    score_sofr_volume, score_sofr_bgcr_spread, score_bgcr_tgcr_spread,
+    score_ust_repo_fails, score_otr_oftr_spread,
+    score_rrp, score_move, score_nfci, score_stlfsi,
+    score_baa10y, score_usd_index, score_sofr_effr, score_srf,
+    score_vix_curve, score_fed_sec_lending, score_hy_oas,
+    score_intraday_rates_moves, score_microstructure, score_usdjpy,
+    score_jp10y, score_us_jp_spread, score_tga, score_bank_reserves,
+    score_obfr_effr, score_ig_oas, score_cp_ted, score_yield_curve,
+    score_real_yield, score_breakeven, score_mortgage_spread, score_vvix,
+    score_skew, score_vix_front_end, score_move_vix_ratio, score_gold,
+    score_em_fx_stress, score_fed_bs_delta, score_rrp_wow, score_tga_wow,
+    score_sofr90_ois_proxy, score_equity_breadth, score_jgb_velocity,
+    score_nikkei, score_eurjpy_carry, score_spy_pcr,
+    score_primary_dealer_net, score_tga_daily, score_rate_expectations,
+    score_cot, score_auction, score_credit_cliff,
+    score_ofr_fsi, score_anfci, score_initial_claims,
+    score_vol_risk_premium, score_skew_slope, score_cip_proxy,
+    score_wti, score_copper_gold, score_euro_hy, score_emb_lqd,
+    score_bdi, score_withholding, score_cfpb, score_btc_funding,
+    score_zillow_lead, score_edgar_going_concern, score_auction_tail,
+    score_congressional_trading, score_finra_short_ratio,
+    score_finra_ats_dark_pool, score_insider_clusters, score_grid_demand,
+    score_kcfsi, score_fdic_failures, score_tsa_throughput,
+    score_cuts_priced_in, score_bank_stress_proxy, score_revision_breadth,
+    score_underwear_index, score_bee_colony,
+    score_joint_conditions,
+)
 from _mw_meta import METRIC_META           # source/unit registry
 from _mw_fetch import parallel_fetch, _acquire_lock, _release_lock
+from dashboard._compute import compute_weighted_score
 
 # METRIC_META    → _mw_meta.py (imported above)
 # Lock + fetch   → _mw_fetch.py (imported above)
@@ -356,11 +384,24 @@ def _run() -> dict:
     sig = score_edgar_auditor_surge(_d("edgar_aud"))
     rows.append(["EDGAR going-concern entity surge", sig.level, sig.detail])
 
+    # ---------- CURIOSITIES (excluded from composite score) ----------
+    sig = fetchers.score_steam_players(F.get("steam"))
+    rows.append(["Steam concurrent players", sig.level, sig.detail])
+
+    sig = score_bee_colony(_d("bee"))
+    rows.append(["Bee colony loss (USDA NASS)", sig.level, sig.detail])
+
+    sig = score_underwear_index(_d("underwear"))
+    rows.append(["Men's Underwear Index (HBI)", sig.level, sig.detail])
+
     # ---------- Assemble DataFrame ----------
     df = pd.DataFrame(rows, columns=["Metric", "Signal", "Details"])
 
     csv_path = os.path.join(DATA_DIR, f"{datestamp}_market_snapshot.csv")
     df.to_csv(csv_path, index=False)
+
+    # Build lookup once — used by composite score, DB persist, and markdown report.
+    _lookup = dict(zip(df["Metric"], df["Signal"]))
 
     # ---------- Explicit numeric values for core metrics ----------
     # Avoids extract_first_number() regex on formatted detail strings.
@@ -370,32 +411,112 @@ def _run() -> dict:
     _gld = F.get("gold") or {}
     _gcr = F.get("sofr_bgcr") or {}
     _VALUE_NUMS: dict[str, float | None] = {
+        # FUNDING PLUMBING
         "RRP total & counterparties":         _rrp.get("rrp_total"),
         "SOFR – EFFR spread":                 F.get("sofr_effr"),
-        "VIX curve (M1 vs M2)":              _vxc.get("m1"),
+        "Standing Repo Facility usage":       F.get("srf"),
+        "VIX curve (M1 vs M2)":             _vxc.get("m1"),
+        "Fed securities lending":             F.get("sec_lend"),
+        "Primary dealer net UST":             F.get("pd_net"),
         "HY OAS":                             F.get("hy_oas"),
+        "TLT & UST10y intraday":             (F.get("intraday") or {}).get("tnx_bps"),
         "MOVE (Treasury volatility)":         F.get("move"),
-        "NFCI (financial conditions)":        F.get("nfci"),
+        "SOFR daily volume":                  F.get("sofr_vol"),
+        "OTR/OFTR 10Y spread":               F.get("otr_oftr"),
+        "UST repo fails":                     F.get("ust_fails"),
+        "SOFR–BGCR spread":                  round((float(_gcr["sofr"]) - float(_gcr["bgcr"])) * 100, 2)
+                                             if _gcr.get("sofr") is not None and _gcr.get("bgcr") is not None
+                                             else None,
+        "BGCR–TGCR spread":                 round((float(_gcr["bgcr"]) - float(_gcr["tgcr"])) * 100, 2)
+                                             if _gcr.get("bgcr") is not None and _gcr.get("tgcr") is not None
+                                             else None,
+        # CREDIT / SPREADS
+        "IG OAS (BAMLC0A0CM)":               F.get("ig_oas"),
+        "Baa–10Y spread (credit risk)":       F.get("baa10y"),
+        "CP–T-bill spread (TED proxy)":       F.get("cp_ted"),
+        "OBFR–EFFR spread":                   F.get("obfr_effr"),
+        "Euro HY OAS":                        F.get("euro_hy"),
+        "EMB–LQD 1M return spread":           F.get("emb_lqd"),
+        "BBB OAS (fallen-angel cliff)":       cliff.get("bbb_oas"),
+        "CCC/BB OAS ratio":                   cliff.get("ccc_oas"),
+        # RATES / YIELD CURVE
         "2s10s yield curve":                  F.get("s2s10s"),
         "3m10y yield curve":                  F.get("s3m10y"),
         "10Y TIPS real yield":                F.get("real_yield"),
         "10Y breakeven inflation":            F.get("breakeven"),
-        "USD/JPY (carry proxy)":              F.get("usdjpy_spot"),
-        "Bank reserves (WRESBAL)":            F.get("reserves"),
-        "TGA balance":                        F.get("tga"),
-        "Fed balance sheet WoW delta":        F.get("fed_bs"),
-        "Gold vs real yields":               _gld.get("price"),
-        "UST repo fails":                     F.get("ust_fails"),
-        "IG OAS (BAMLC0A0CM)":               F.get("ig_oas"),
-        "Baa–10Y spread (credit risk)":       F.get("baa10y"),
-        "CP–T-bill spread (TED proxy)":       F.get("cp_ted"),
         "30Y Mortgage–10Y spread":            F.get("mort_spread"),
+        "Japan 10Y (JGB10)":                 F.get("jp10y"),
+        "US10Y–JP10Y spread":                F.get("us_jp_spread"),
+        "JGB 10Y velocity (MoM bps)":        F.get("jgb_vel"),
+        # VOLATILITY / TAIL
         "VVIX (vol-of-VIX)":                 F.get("vvix"),
-        "SOFR daily volume":                  F.get("sofr_vol"),
-        "OTR/OFTR 10Y spread":               F.get("otr_oftr"),
-        "SOFR–BGCR spread":                  round((float(_gcr["sofr"]) - float(_gcr["bgcr"])) * 100, 2)
-                                             if _gcr.get("sofr") is not None and _gcr.get("bgcr") is not None
-                                             else None,
+        "SKEW (tail risk)":                  F.get("skew"),
+        "VIX front-end (VIX9D/VIX1D)":      vfe.get("vix9d"),
+        "Vol risk premium (VIX/RV)":         F.get("vrp"),
+        "SPX skew slope":                    F.get("skew_slope"),
+        # JPY / CARRY
+        "USD/JPY (carry proxy)":              F.get("usdjpy_spot"),
+        "Nikkei 225 (carry proxy)":          F.get("nikkei"),
+        "EUR/JPY (broad yen signal)":        F.get("eurjpy"),
+        # MACRO INDICES
+        "NFCI (financial conditions)":        F.get("nfci"),
+        "STLFSI4 (financial stress)":        F.get("stlfsi"),
+        "OFR Financial Stress Index":        F.get("ofr_fsi"),
+        "ANFCI (adj. fin. conditions)":      F.get("anfci"),
+        "KCFSI (Kansas City FSI)":           F.get("kcfsi"),
+        "Initial jobless claims":            claims.get("icsa"),
+        "C&I loan tightening":               cliff.get("ci_tightening"),
+        # FED / LIQUIDITY
+        "TGA balance":                        F.get("tga"),
+        "Bank reserves (WRESBAL)":            F.get("reserves"),
+        "Fed balance sheet WoW delta":        F.get("fed_bs"),
+        "RRP weekly velocity":               F.get("rrp_wow"),
+        "TGA weekly velocity":               F.get("tga_wow"),
+        "TGA balance (daily)":               F.get("tga_daily"),
+        "FRA-OIS proxy (SOFR90-EFFR)":       F.get("sofr90"),
+        "Rate expectations (SOFR/FedWatch)": F.get("sofr_slope"),
+        # EQUITY BREADTH
+        "Equity breadth (RSP/SPY & IWM/SPY)": (F.get("breadth") or {}).get("rsp_spy_ratio"),
+        "SPY put/call ratio":                F.get("spy_pcr"),
+        # COMMODITIES
+        "Gold vs real yields":              _gld.get("price"),
+        "WTI crude 5d move":               F.get("wti"),
+        "Copper/Gold ratio":               F.get("cu_ratio"),
+        "Baltic Dry Index (BDI)":          F.get("bdi"),
+        "Cushing crude inventory":         F.get("cushing"),
+        # TSY INTERNALS
+        "USD index (DTWEXBGS)":            F.get("usd_index"),
+        "Auction health: 2Y":              (auctions.get("2Y") or {}).get("btc"),
+        "Auction health: 10Y":             (auctions.get("10Y") or {}).get("btc"),
+        "Auction health: 30Y":             (auctions.get("30Y") or {}).get("btc"),
+        "COT: 10Y Treasury spec net":      (cot.get("10Y_Treas") or {}).get("net"),
+        "COT: JPY spec net":               (cot.get("JPY") or {}).get("net"),
+        "COT: S&P 500 spec net":           (cot.get("SP500") or {}).get("net"),
+        "COT: Gold spec net":              (cot.get("Gold") or {}).get("net"),
+        "COT: EUR spec net":               (cot.get("EUR") or {}).get("net"),
+        # ADVANCED
+        "CIP deviation (USD/JPY)":         F.get("cip"),
+        "Bank stress proxy (XLF IV/RV)":   (F.get("bank_stress") or {}).get("iv_rv_ratio"),
+        "Earnings revision breadth":       F.get("rev_breadth"),
+        "FDIC bank failures (90d)":        F.get("fdic"),
+        "Cuts priced in (3M)":             F.get("cuts"),
+        # OSINT / ALT DATA
+        "BTC perp funding rate":           F.get("btc_fund"),
+        "Withheld tax receipts WoW%":      F.get("withholding"),
+        "CFPB bank complaint surge":       F.get("cfpb"),
+        "Zillow rent vs CPI shelter lead": F.get("zori"),
+        "SEC going concern filings (30d)": (F.get("edgar_gc") or {}).get("count_30d"),
+        "FINRA short ratio (S&P basket)":  (F.get("finra_short") or {}).get("ratio"),
+        "Power grid demand YoY (EIA)":     (F.get("eia_grid") or {}).get("yoy_pct"),
+        "TSA throughput WoW%":             F.get("tsa"),
+        "Financial news sentiment (RSS)":  (F.get("news_sent") or {}).get("compound"),
+        "EDGAR going-concern entity surge":(F.get("edgar_aud") or {}).get("entity_count"),
+        "Congressional trading clusters":  (F.get("congress") or {}).get("cluster_count"),
+        "Form 4 insider clusters":         (F.get("insider") or {}).get("cluster_count"),
+        # CURIOSITIES
+        "Steam concurrent players":        F.get("steam"),
+        "Bee colony loss (USDA NASS)":     (F.get("bee") or {}).get("loss_count"),
+        "Men's Underwear Index (HBI)":     (F.get("underwear") or {}).get("yoy_pct"),
     }
 
     # ---------- Persist to DB ----------
@@ -424,11 +545,11 @@ def _run() -> dict:
             print(f"[WARN] {len(_persist_errors)} metric(s) failed to persist: "
                   f"{[m for m, _ in _persist_errors]}")
         db_finalize(con, run_id)
-        _nr = int((df["Signal"] == "RED").sum())
-        _na = int((df["Signal"] == "AMBER").sum())
-        _nt = len(df)
-        db_upsert_outcome(con, _today(),
-                          int((_nr * 100 + _na * 45) / max(_nt, 1)), _nr, _na)
+        _n_red   = int((df["Signal"] == "RED").sum())
+        _n_amber = int((df["Signal"] == "AMBER").sum())
+        _composite = compute_weighted_score(df, _lookup)
+        db_upsert_outcome(con, _today(), _composite, _n_red, _n_amber)
+        con.commit()
     except Exception:
         con.rollback()
         raise
@@ -456,7 +577,6 @@ def _run() -> dict:
     md.append(f"**Summary:** RED={reds}, AMBER={ambers}, GREEN={greens}")
 
     # Composite joint-condition signals
-    _lookup = dict(zip(df["Metric"], df["Signal"]))
     _composites = score_joint_conditions(_lookup)
     if _composites:
         md.append("")
@@ -509,7 +629,7 @@ def _run() -> dict:
         )
         print(_warn)
         try:
-            from winotify import Notification, audio
+            from winotify import Notification, audio  # type: ignore[import-untyped]
             n = Notification(
                 app_id="MarketWatcher",
                 title="DATA COVERAGE DEGRADED",

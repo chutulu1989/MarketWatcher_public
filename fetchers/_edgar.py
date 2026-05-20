@@ -71,7 +71,6 @@ def get_google_trends() -> Dict[str, Optional[float]]:
         return {k: cached.get(k) for k in out}
 
     # Attempt live fetch; on total failure fall back to stale cache (up to 48h).
-    _pytrends_ok = False
     try:
         import time as _time
         import warnings
@@ -91,7 +90,6 @@ def get_google_trends() -> Dict[str, Optional[float]]:
                     if len(history) >= 4:
                         out[key] = _z_score(history[-1], history[:-1])
                     _time.sleep(2.5)
-                    _pytrends_ok = True
                     break
                 except Exception as exc:
                     exc_str = str(exc)

@@ -6,6 +6,7 @@ No Streamlit imports. Depends on _constants and _html only.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from typing import Tuple
 
 import pandas as pd
 
@@ -38,7 +39,8 @@ def get_signal_deltas(frames: dict) -> dict:
 
 
 def _compute_score_history(all_df: pd.DataFrame) -> dict:
-    """Return {date: weighted_score_int} for every scan date in all_df."""
+    """Return {date: weighted_score_int} for every scan date in all_df.
+    N/A metrics are excluded from the denominator so data outages don't suppress the score."""
     sig_pts = SIG_PTS
     result = {}
     for date, grp in all_df.groupby("Date"):
@@ -51,14 +53,17 @@ def _compute_score_history(all_df: pd.DataFrame) -> dict:
             for m in metrics:
                 if m in KNOWN_STUBS or m in COMPOSITE_EXCLUDED:
                     continue
+                sig = lk.get(m, "N/A")
+                if sig == "N/A":
+                    continue
                 total_w += w
-                total_s += w * sig_pts.get(lk.get(m, "N/A"), 0)
+                total_s += w * sig_pts.get(sig, 0)
         result[date] = int(total_s / max(total_w, 1))
     return result
 
 
 def _compute_category_scores(latest_df: pd.DataFrame) -> dict:
-    """Return {cat: 0-100 score} for latest scan."""
+    """Return {cat: 0-100 score} for latest scan. N/A metrics excluded from denominator."""
     sig_pts = SIG_PTS
     lk = dict(zip(latest_df["Metric"], latest_df["Signal"]))
     result = {}
@@ -67,7 +72,10 @@ def _compute_category_scores(latest_df: pd.DataFrame) -> dict:
         for m in metrics:
             if m in KNOWN_STUBS or m in COMPOSITE_EXCLUDED:
                 continue
-            pts += sig_pts.get(lk.get(m, "N/A"), 0)
+            sig = lk.get(m, "N/A")
+            if sig == "N/A":
+                continue
+            pts += sig_pts.get(sig, 0)
             cnt += 1
         result[cat] = int(pts / max(cnt, 1))
     return result
@@ -127,6 +135,7 @@ def _compute_osint_market_divergence(
 
 
 def compute_weighted_score(latest_df: pd.DataFrame, lookup: dict) -> int:
+    """Factor-weighted composite stress score (0–100). N/A metrics excluded from denominator."""
     sig_pts = SIG_PTS
     total_w = 0.0
     total_s = 0.0
@@ -137,9 +146,41 @@ def compute_weighted_score(latest_df: pd.DataFrame, lookup: dict) -> int:
         for m in metrics:
             if m in KNOWN_STUBS or m in COMPOSITE_EXCLUDED:
                 continue
+            sig = get_signal(m, lookup)
+            if sig == "N/A":
+                continue
             total_w += w
-            total_s += w * sig_pts.get(get_signal(m, lookup), 0)
+            total_s += w * sig_pts.get(sig, 0)
     return int(total_s / max(total_w, 1))
+
+
+def compute_score_with_coverage(lookup: dict) -> Tuple[int, int, int]:
+    """Return (weighted_score, n_valid, n_total_eligible).
+
+    n_valid: metrics that contributed to the score (non-N/A, non-stub, non-excluded).
+    n_total_eligible: all metrics that would contribute if data were available.
+    Use for displaying 'Score: 34 | 62/78 metrics'.
+    """
+    sig_pts = SIG_PTS
+    total_w = 0.0
+    total_s = 0.0
+    n_valid = 0
+    n_total = 0
+    for cat, metrics in CATEGORIES.items():
+        w = CATEGORY_WEIGHTS.get(cat, 1.0)
+        if w == 0.0:
+            continue
+        for m in metrics:
+            if m in KNOWN_STUBS or m in COMPOSITE_EXCLUDED:
+                continue
+            n_total += 1
+            sig = get_signal(m, lookup)
+            if sig == "N/A":
+                continue
+            n_valid += 1
+            total_w += w
+            total_s += w * sig_pts.get(sig, 0)
+    return int(total_s / max(total_w, 1)), n_valid, n_total
 
 
 def get_staleness_label(metric: str, fetched_at) -> str:

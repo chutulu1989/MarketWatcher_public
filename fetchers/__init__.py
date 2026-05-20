@@ -10,7 +10,7 @@ Submodule layout:
 from __future__ import annotations
 
 # Shared state accessed directly by market_dashboard.py and tests
-from ._config import ROOT, DATA_DIR, REPORT_DIR, DATESTAMP
+from ._config import ROOT, DATA_DIR, REPORT_DIR
 from ._config import _stale_metrics
 from ._config import _session          # exposed for test monkeypatching
 from ._config import _sign_cache, _verify_cache  # exposed for test access
@@ -28,7 +28,7 @@ from ._osint import *   # noqa: F401,F403
 
 __all__ = [
     # Infrastructure (used by market_dashboard.py)
-    "ROOT", "DATA_DIR", "REPORT_DIR", "DATESTAMP",
+    "ROOT", "DATA_DIR", "REPORT_DIR",
     # Data fetchers
     "get_fred_value",
     "get_move_index", "get_nfci", "get_stlfsi",

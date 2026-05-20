@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Optional, Dict, Any, List, Tuple
 from statistics import mean
 from db import Signal, max_level, bps, fmt_usd, _safe_float, _z_score
-from config import _t, _t_reg
+from thresholds import _t, _t_reg
 
 __all__ = [
     "score_sofr_volume", "score_sofr_bgcr_spread", "score_bgcr_tgcr_spread",

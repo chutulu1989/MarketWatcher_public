@@ -8,7 +8,7 @@ Two concerns:
 """
 import pytest
 from db import Signal
-from config import THRESHOLDS, _t
+from thresholds import THRESHOLDS, _t
 from scorers import score_move, score_bank_reserves, score_auction
 
 

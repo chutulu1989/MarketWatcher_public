@@ -94,8 +94,7 @@ REPORT_DIR = os.path.join(ROOT, "reports")
 os.makedirs(DATA_DIR,   exist_ok=True)
 os.makedirs(REPORT_DIR, exist_ok=True)
 
-_today    = dt.date.today                     # callable alias — fresh date on every call
-DATESTAMP = _today().strftime("%Y%m%d")       # computed once at startup for file-naming
+_today = dt.date.today   # callable alias — fresh date on every call
 
 fred = Fred(api_key=FRED_API_KEY) if FRED_API_KEY else None
 

@@ -196,6 +196,12 @@ CREATE TABLE IF NOT EXISTS signal_outcomes (
   created_at       TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_outcomes_tagged ON signal_outcomes(outcome_tagged, run_date);
+
+CREATE TABLE IF NOT EXISTS schema_version (
+  version     INTEGER NOT NULL,
+  applied_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+INSERT OR IGNORE INTO schema_version (version) VALUES (1);
     """
     with db_connect() as con:
         con.executescript(schema)

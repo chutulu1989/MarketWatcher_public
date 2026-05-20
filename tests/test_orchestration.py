@@ -69,6 +69,9 @@ _DICT_STUBS: dict = {
     "get_finra_short_ratio": lambda: {"ratio": None, "date": None},
     "get_bank_stress_proxy": lambda: {"iv_rv_ratio": None, "deposit_wow_pct": None},
     "get_gme_ftd":           lambda: {},
+    # CURIOSITIES
+    "get_bee_colony_loss":   lambda: {"loss_count": None, "year": None, "note": "stub"},
+    "get_underwear_index":   lambda: {"yoy_pct": None, "note": "stub"},
 }
 
 
@@ -216,6 +219,115 @@ class TestDbPersistence:
             ).fetchone()
         assert row is not None
         assert row[0] is not None   # run_date
+
+
+# ── Composite score formula tests ────────────────────────────────────────────
+
+class TestCompositeScoreFormula:
+    """Verify the orchestrator wires the weighted formula, not the old count-based one."""
+
+    def test_signal_outcomes_row_created(self, null_run, tmp_db):
+        """_run() must write a signal_outcomes row for the run date."""
+        null_run._run()
+        with sqlite3.connect(str(tmp_db)) as con:
+            row = con.execute("SELECT composite_score FROM signal_outcomes").fetchone()
+        assert row is not None
+
+    def test_signal_outcomes_score_is_int_in_range(self, null_run, tmp_db):
+        """composite_score must be an integer in [0, 100]."""
+        null_run._run()
+        with sqlite3.connect(str(tmp_db)) as con:
+            score = con.execute(
+                "SELECT composite_score FROM signal_outcomes"
+            ).fetchone()[0]
+        assert isinstance(score, int)
+        assert 0 <= score <= 100
+
+    def test_all_na_gives_zero_score(self, monkeypatch, tmp_db, tmp_path):
+        """When every metric is N/A the composite score must be 0 (not NaN or ghost score)."""
+        from dashboard._compute import compute_weighted_score
+        from dashboard._constants import CATEGORIES, KNOWN_STUBS, COMPOSITE_EXCLUDED
+
+        all_metrics = [
+            m for metrics in CATEGORIES.values() for m in metrics
+            if m not in KNOWN_STUBS and m not in COMPOSITE_EXCLUDED
+        ]
+        df = pd.DataFrame(
+            [(m, "N/A") for m in all_metrics], columns=["Metric", "Signal"]
+        )
+        lookup = dict(zip(df["Metric"], df["Signal"]))
+        score = compute_weighted_score(df, lookup)
+        assert score == 0
+
+    def test_na_excluded_from_denominator(self):
+        """N/A metrics must NOT drag the score toward 0.
+
+        Scenario: 1 RED metric + 99 N/A metrics.
+        Old formula: (1*100 + 0*45) / 100 = 1  ← suppressed by N/A denominator.
+        Correct formula: 100 (only 1 contributing metric, which is RED).
+        """
+        from dashboard._compute import compute_weighted_score
+        from dashboard._constants import CATEGORIES, KNOWN_STUBS, COMPOSITE_EXCLUDED
+
+        eligible = [
+            m for metrics in CATEGORIES.values() for m in metrics
+            if m not in KNOWN_STUBS and m not in COMPOSITE_EXCLUDED
+        ]
+        assert len(eligible) >= 2, "Need at least 2 eligible metrics for this test"
+
+        # Make first eligible metric RED, everything else N/A
+        lookup = {m: "N/A" for m in eligible}
+        lookup[eligible[0]] = "RED"
+        df = pd.DataFrame(list(lookup.items()), columns=["Metric", "Signal"])
+
+        score = compute_weighted_score(df, lookup)
+        # With N/A excluded from denominator, one RED metric → score = 100
+        assert score == 100, (
+            f"Expected 100 (only one non-N/A metric is RED), got {score}. "
+            "N/A metrics are likely still counted in the denominator."
+        )
+
+    def test_weighted_score_exceeds_naive_count_score(self):
+        """HIGH-WEIGHT RED metrics should score higher than LOW-WEIGHT RED metrics.
+
+        Scenario: compare one RED in FUNDING PLUMBING (w=3.5) vs one RED in
+        OSINT / ALT DATA (w=0.3). The weighted score for the high-weight RED must
+        exceed the low-weight RED. This is robust regardless of total metric count
+        because the 10x weight ratio survives integer rounding.
+        """
+        from dashboard._compute import compute_weighted_score
+        from dashboard._constants import CATEGORIES, KNOWN_STUBS, COMPOSITE_EXCLUDED
+
+        def _eligible(cat):
+            return [m for m in CATEGORIES.get(cat, [])
+                    if m not in KNOWN_STUBS and m not in COMPOSITE_EXCLUDED]
+
+        funding_metrics = _eligible("FUNDING PLUMBING")
+        osint_metrics   = _eligible("OSINT / ALT DATA")
+        assert funding_metrics, "FUNDING PLUMBING must have eligible metrics"
+        assert osint_metrics,   "OSINT / ALT DATA must have eligible metrics"
+
+        all_eligible = [
+            m for metrics in CATEGORIES.values() for m in metrics
+            if m not in KNOWN_STUBS and m not in COMPOSITE_EXCLUDED
+        ]
+
+        # Score with one RED in high-weight category (FUNDING PLUMBING, w=3.0)
+        lk_high = {m: "GREEN" for m in all_eligible}
+        lk_high[funding_metrics[0]] = "RED"
+        df_high = pd.DataFrame(list(lk_high.items()), columns=["Metric", "Signal"])
+        score_high = compute_weighted_score(df_high, lk_high)
+
+        # Score with one RED in low-weight category (OSINT / ALT DATA, w=0.3)
+        lk_low = {m: "GREEN" for m in all_eligible}
+        lk_low[osint_metrics[0]] = "RED"
+        df_low = pd.DataFrame(list(lk_low.items()), columns=["Metric", "Signal"])
+        score_low = compute_weighted_score(df_low, lk_low)
+
+        assert score_high > score_low, (
+            f"RED in FUNDING PLUMBING (score={score_high}) must exceed RED in "
+            f"OSINT / ALT DATA (score={score_low}). Weight ratio is 3.0/0.3=10x."
+        )
 
 
 # ── Lock mechanism tests ──────────────────────────────────────────────────────

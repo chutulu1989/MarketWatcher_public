@@ -12,7 +12,7 @@ Regime-conditioned thresholds:
     normal flat threshold, allowing different alert levels per macro regime.
 
 Usage in scorers:
-    from config import _t, _t_reg
+    from thresholds import _t, _t_reg
     if v > _t("move", "red_above", 130): ...          # regime-insensitive
     if v > _t_reg("nfci", "red_above", 0.5): ...      # regime-aware
 """

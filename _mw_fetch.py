@@ -19,6 +19,12 @@ import fetchers
 from db import db_connect, _today, _log_fetch_error
 from _mw_meta import _FETCH_PLAN, _FETCH_CADENCE, _CADENCE_SCALAR_FALLBACK
 
+_unknown_fetchers = [fn for _, fn in _FETCH_PLAN if not hasattr(fetchers, fn)]
+if _unknown_fetchers:
+    raise ImportError(
+        f"_FETCH_PLAN references unknown fetcher functions: {_unknown_fetchers}"
+    )
+
 # ─────────────────────────── Lock ─────────────────────────────────
 
 _LOCK_PATH = Path(os.path.dirname(os.path.abspath(__file__))) / ".run.lock"

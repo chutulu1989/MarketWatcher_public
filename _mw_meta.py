@@ -121,6 +121,10 @@ METRIC_META: Dict[str, Tuple[str, str]] = {
     "Earnings revision breadth":      ("Yahoo",       "fraction"),
     "Financial news sentiment (RSS)":        ("RSS/NLP",  "compound"),
     "EDGAR going-concern entity surge":      ("EDGAR",    "entities"),
+    # CURIOSITIES — Steam/bee/underwear not previously in METRIC_META
+    "Men's Underwear Index (HBI)":          ("Yahoo",    "YoY %"),
+    "Steam concurrent players":             ("Steam",    "M players"),
+    "Bee colony loss (USDA NASS)":          ("USDA",     "% loss"),
 }
 
 # ─────────────────────────── Fetch plan ───────────────────────────
@@ -217,6 +221,10 @@ _FETCH_PLAN: List[Tuple[str, str]] = [
     ("rev_breadth",  "get_earnings_revision_breadth"),
     ("news_sent",    "get_financial_news_sentiment"),
     ("edgar_aud",    "get_edgar_auditor_surge"),
+    # CURIOSITIES — fetched but excluded from composite score
+    ("steam",        "get_steam_players"),
+    ("bee",          "get_bee_colony_loss"),
+    ("underwear",    "get_underwear_index"),
 ]
 
 # ─────────────────────────── Fetch cadence ────────────────────────

@@ -38,6 +38,7 @@ def _no_real_network(monkeypatch):
 
     monkeypatch.setattr(fetchers._session, "get", _blocked)
     monkeypatch.setattr(fetchers._session, "post", _blocked)
+    fetchers._stale_metrics.clear()
 
 
 @pytest.fixture()

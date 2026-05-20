@@ -22,9 +22,10 @@ from dotenv import load_dotenv
 load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env"))
 
 _GME_WARROOM_ENABLED = os.getenv("ENABLE_GME_WARROOM", "0").strip().lower() in ("1", "true", "yes")
+_gwr = None  # type: ignore[assignment]
 try:
     if _GME_WARROOM_ENABLED:
-        from dashboard import gme_warroom as _gwr
+        from dashboard import gme_warroom as _gwr  # type: ignore[assignment]
         _GWR_AVAILABLE = True
     else:
         _GWR_AVAILABLE = False
@@ -33,10 +34,8 @@ except Exception:
 
 try:
     from dashboard import signal_views as _sv
-    _SV_AVAILABLE = True
 except Exception:
     _sv = None  # type: ignore[assignment]
-    _SV_AVAILABLE = False
 
 try:
     import yfinance as _yf
@@ -67,6 +66,7 @@ _OSINT_CFG_PATH  = os.path.join(_APP_ROOT, "osint_config.json")
 _GT_CACHE_PATH   = os.path.join(_APP_ROOT, "data", "google_trends_cache.json")
 _DB_PATH         = os.path.join(_APP_ROOT, "marketwatcher.db")
 _TRIGGERS_PATH   = os.path.join(_APP_ROOT, "data", "bingo_triggers.json")
+_SEC_ENTITIES_PATH = os.path.join(_APP_ROOT, "data", "sec_entities.json")
 _USER_AGENT      = os.getenv("APP_USER_AGENT", "MarketWatcher/1.0 research@example.com")
 
 # Ensure project root is importable (db.py, scorers.py, fetchers.py live there)
@@ -88,7 +88,11 @@ except Exception:
 from dashboard._constants import (
     OB, SIG_COLOR, SIG_BG, SIG_RANK, SIG_PTS, SCORE_THRESHOLDS,
     CATEGORIES, KNOWN_STUBS, COMPOSITE_EXCLUDED, CATEGORY_WEIGHTS,
-    METRIC_STALENESS, SEC_ENTITIES, _OSINT_CFG_DEFAULT,
+    METRIC_STALENESS,
+)
+from fetchers._config import (
+    _OSINT_CONFIG_DEFAULT as _OSINT_CFG_DEFAULT,
+    load_osint_config, save_osint_config,
 )
 from dashboard._html import (
     _html, _rgba, badge, dot, corners, section_label, _hrule,
@@ -97,29 +101,21 @@ from dashboard._html import (
 from dashboard._compute import (
     get_signal_deltas, _compute_score_history, _compute_category_scores,
     _compute_streaks, _compute_osint_market_divergence,
-    compute_weighted_score, get_staleness_label,
+    compute_weighted_score, compute_score_with_coverage, get_staleness_label,
 )
 
 
-def _load_osint_cfg() -> dict:
-    try:
-        if os.path.exists(_OSINT_CFG_PATH):
-            cfg = json.loads(open(_OSINT_CFG_PATH, encoding="utf-8").read())
-            for k, v in _OSINT_CFG_DEFAULT["sources"].items():
-                cfg.setdefault("sources", {}).setdefault(k, v)
-            cfg.setdefault("google_trends", _OSINT_CFG_DEFAULT["google_trends"])
-            return cfg
-    except Exception:
-        pass
-    return json.loads(json.dumps(_OSINT_CFG_DEFAULT))  # deep copy
+_load_osint_cfg = load_osint_config
+_save_osint_cfg = save_osint_config
 
 
-def _save_osint_cfg(cfg: dict) -> bool:
+@st.cache_data(ttl=3600)
+def _load_sec_entities() -> list:
     try:
-        open(_OSINT_CFG_PATH, "w", encoding="utf-8").write(json.dumps(cfg, indent=2))
-        return True
+        with open(_SEC_ENTITIES_PATH, encoding="utf-8") as f:
+            return json.load(f)
     except Exception:
-        return False
+        return []
 
 
 
@@ -778,6 +774,30 @@ def render_topbar(latest_date) -> None:
 # ── Systemic convergence alert ────────────────────────────────────────────────
 _SYSTEMIC_CATS = ("FUNDING PLUMBING", "CREDIT / SPREADS", "RATES / YIELD CURVE", "VOLATILITY / TAIL")
 
+def _check_category_na_alarms(lookup: dict, threshold: float = 0.60) -> list[str]:
+    """Return list of category names where >threshold fraction of metrics are N/A."""
+    alarms = []
+    for cat, metrics in CATEGORIES.items():
+        eligible = [m for m in metrics if m not in KNOWN_STUBS and m not in COMPOSITE_EXCLUDED]
+        if not eligible:
+            continue
+        n_na = sum(1 for m in eligible if lookup.get(m, "N/A") == "N/A")
+        if n_na / len(eligible) > threshold:
+            alarms.append(f"{cat} ({n_na}/{len(eligible)} N/A)")
+    return alarms
+
+
+def _render_category_na_alarms(alarms: list[str]) -> None:
+    cats = " · ".join(alarms)
+    st.markdown(
+        f'<div style="background:#ff880022;border:1.5px solid #ffb800;border-radius:6px;'
+        f'padding:8px 16px;margin:4px 0;font-family:Roboto Mono,monospace;font-size:11px;'
+        f'color:#ffb800;letter-spacing:.06em;">'
+        f'⚠ DATA OUTAGE: {cats}</div>',
+        unsafe_allow_html=True,
+    )
+
+
 def _check_systemic_convergence(lookup: dict) -> str | None:
     """Return alert string when ≥3 of the 4 core stress categories are RED."""
     red_cats = []
@@ -808,6 +828,8 @@ def render_header(
     counts: dict[str, int],
     composite: str,
     weighted_score: int | None = None,
+    n_valid: int | None = None,
+    n_total: int | None = None,
 ) -> None:
     red_n   = counts.get("RED",   0)
     amber_n = counts.get("AMBER", 0)
@@ -867,6 +889,7 @@ def render_header(
       <span style="font-family:Roboto Mono,monospace;font-size:8px;color:{OB['amber']};">▌ ELEVATED</span>
       <span style="font-family:Roboto Mono,monospace;font-size:8px;color:{OB['red']};">▌ CRITICAL</span>
     </div>
+    {f'<div style="font-family:Roboto Mono,monospace;font-size:7px;color:{OB["amber"]};letter-spacing:.12em;margin-top:4px;">⚠ {n_valid}/{n_total} METRICS</div>' if n_valid is not None and n_total is not None and n_valid < n_total else ''}
   </div>
 </div>"""), unsafe_allow_html=True)
 
@@ -912,8 +935,12 @@ def render_category_grid(latest_df, deltas: dict | None = None, streaks: dict | 
     details_lookup = dict(zip(latest_df["Metric"], latest_df["Details"]))
     fetched_lookup = dict(zip(latest_df["Metric"], latest_df["FetchedAt"])) if "FetchedAt" in latest_df.columns else {}
 
+    _CURIOSITIES_CAT = "CURIOSITIES"
     cols = st.columns(4)
-    for idx, (cat, metrics) in enumerate(CATEGORIES.items()):
+    grid_idx = 0
+    for cat, metrics in CATEGORIES.items():
+        if cat == _CURIOSITIES_CAT:
+            continue
         sigs = [get_signal(m, lookup) for m in metrics]
         w    = worst(sigs)
         bc   = SIG_COLOR.get(w, OB["na"])
@@ -939,7 +966,6 @@ def render_category_grid(latest_df, deltas: dict | None = None, streaks: dict | 
                 continue
 
             if m in COMPOSITE_EXCLUDED:
-                sig_c = SIG_COLOR.get(sig, OB["na"])
                 rows += (
                     f'<div style="display:flex;justify-content:space-between;align-items:center;'
                     f'padding:3px 0;border-bottom:1px solid {OB["border"]}22;opacity:0.75;"'
@@ -987,7 +1013,7 @@ def render_category_grid(latest_df, deltas: dict | None = None, streaks: dict | 
                 f'</div>'
             )
 
-        with cols[idx % 4]:
+        with cols[grid_idx % 4]:
             st.markdown(_html(f"""
 <div style="position:relative;background:{OB['bg_panel']};border:1px solid {bc}38;
             border-left:3px solid {bc};padding:10px 12px 8px;margin-bottom:10px;">
@@ -998,6 +1024,36 @@ def render_category_grid(latest_df, deltas: dict | None = None, streaks: dict | 
     <div style="display:flex;align-items:center;gap:5px;">{dot(w,8)}&nbsp;{badge(w)}</div>
   </div>
   {rows}
+</div>"""), unsafe_allow_html=True)
+        grid_idx += 1
+
+    # ── CURIOSITIES expander — display-only, excluded from composite score ─────
+    cur_metrics = CATEGORIES.get(_CURIOSITIES_CAT, [])
+    if cur_metrics:
+        cur_sigs = [get_signal(m, lookup) for m in cur_metrics]
+        with st.expander("▶  CURIOSITIES — INFORMATIONAL ONLY (excluded from stress score)", expanded=False):
+            cur_rows = ""
+            for m, sig in zip(cur_metrics, cur_sigs):
+                short  = (m[:28] + "…") if len(m) > 28 else m
+                det    = details_lookup.get(m, "")
+                cur_rows += (
+                    f'<div style="display:flex;justify-content:space-between;align-items:center;'
+                    f'padding:3px 0;border-bottom:1px solid {OB["border"]}22;opacity:0.80;"'
+                    f' title="{det}">'
+                    f'<span style="font-family:Roboto Mono,monospace;font-size:8.5px;font-style:italic;'
+                    f'color:{OB["text_dim"]};overflow:hidden;white-space:nowrap;'
+                    f'text-overflow:ellipsis;max-width:200px;">{short}</span>'
+                    f'<span style="display:flex;align-items:center;gap:3px;">'
+                    f'{badge(sig)}'
+                    f'<span style="font-family:Roboto Mono,monospace;font-size:6.5px;'
+                    f'color:{OB["text_dim"]};letter-spacing:.08em;opacity:0.7;">ctx</span>'
+                    f'</span>'
+                    f'</div>'
+                )
+            st.markdown(_html(f"""
+<div style="background:{OB['bg_panel']};border:1px solid {OB['border']}55;
+            border-left:3px solid {OB['na']};padding:10px 12px 8px;">
+  {cur_rows}
 </div>"""), unsafe_allow_html=True)
 
 
@@ -1063,7 +1119,7 @@ def render_timeseries(all_df) -> None:
         paper_bgcolor=OB["bg_panel"], plot_bgcolor=OB["bg_surface"],
         font=dict(family="Roboto Mono, monospace", color=OB["text_dim"], size=10),
         margin=dict(l=50, r=20, t=28, b=40), height=260, showlegend=False,
-        title=dict(text=selected.upper(), x=0.01, xanchor="left",
+        title=dict(text=(selected or "").upper(), x=0.01, xanchor="left",
                    font=dict(size=10, color=OB["text_label"])),
         xaxis=dict(showgrid=True, gridcolor=OB["border"], gridwidth=0.4,
                    zeroline=False, linecolor=OB["border"], tickangle=-30),
@@ -1162,7 +1218,7 @@ def _chart_score_attribution(latest_df: pd.DataFrame) -> None:
                 cnt += 1
                 pts += SIG_PTS.get(lk.get(m, "N/A"), 0)
         contrib[cat] = round((pts / max(cnt, 1)) * w / 100, 2)
-    sorted_cats = sorted(contrib, key=contrib.get, reverse=True)
+    sorted_cats = sorted(contrib, key=lambda k: contrib.get(k) or 0, reverse=True)
     bar_vals = [contrib[c] for c in sorted_cats]
     bar_colors = [OB["red"] if v >= 55 else OB["amber"] if v >= 25 else OB["green"] for v in bar_vals]
     fig3 = go.Figure(go.Bar(
@@ -2175,7 +2231,7 @@ def render_sec_filings() -> None:
   LINKS OPEN SEC.GOV DIRECTLY
 </div>"""), unsafe_allow_html=True)
 
-    for ent in SEC_ENTITIES:
+    for ent in _load_sec_entities():
         cc = OB["accent"]
         cors_e = corners(cc)
         links_html = ""
@@ -2490,10 +2546,11 @@ def _run_bingo_auto_checks() -> dict:
             evidence  = f"{len(rc_dates)} RC posts found in tweet_watch"
             if rc_dates:
                 try:
+                    if _yf is None: raise RuntimeError("yfinance unavailable")
                     h = _yf.Ticker("GME").history(start="2024-01-01", auto_adjust=False)
                     h["ret"] = h["Close"].pct_change() * 100
                     for d in rc_dates:
-                        match = h[h.index.date == d]
+                        match = h[pd.DatetimeIndex(h.index).date == d]
                         if not match.empty and float(match["ret"].iloc[0]) >= 15:
                             triggered = True
                             evidence  = f"RC posted {d}; GME +{float(match['ret'].iloc[0]):.1f}% that day"
@@ -2620,7 +2677,7 @@ def _run_bingo_auto_checks() -> dict:
             _fr = _Fred(api_key=os.getenv("FRED_API_KEY", "")) if _Fred else None
             if _fr is None: raise RuntimeError("fredapi unavailable")
             effr = _fr.get_series("EFFR", observation_start="2024-01-01")
-            delta = effr.diff().dropna()
+            delta: pd.Series = effr.diff().dropna().astype(float)
             big_cuts = delta[delta <= -0.40]
             triggered = len(big_cuts) > 0
             evidence  = (f"EFFR dropped ≥40bps on: {', '.join(str(d.date()) for d in big_cuts.index[:3])}"
@@ -2631,6 +2688,7 @@ def _run_bingo_auto_checks() -> dict:
 
     def _chk_short_squeeze():
         try:
+            if _yf is None: raise RuntimeError("yfinance unavailable")
             h = _yf.Ticker("GME").history(start="2024-01-01", auto_adjust=False)
             daily_ret = h["Close"].pct_change() * 100
             big_days  = daily_ret[daily_ret >= 40]
@@ -2643,6 +2701,7 @@ def _run_bingo_auto_checks() -> dict:
 
     def _chk_gme_100():
         try:
+            if _yf is None: raise RuntimeError("yfinance unavailable")
             h = _yf.Ticker("GME").history(start="2024-01-01", auto_adjust=False)
             highs = h["Close"][h["Close"] >= 100]
             triggered = len(highs) > 0
@@ -2654,6 +2713,7 @@ def _run_bingo_auto_checks() -> dict:
 
     def _chk_btc_150k():
         try:
+            if _yf is None: raise RuntimeError("yfinance unavailable")
             h = _yf.Ticker("BTC-USD").history(start="2024-01-01", auto_adjust=False)
             highs = h["Close"][h["Close"] >= 150000]
             triggered = len(highs) > 0
@@ -2685,6 +2745,7 @@ def _run_bingo_auto_checks() -> dict:
 
     def _chk_3_beat_consensus():
         try:
+            if _yf is None: raise RuntimeError("yfinance unavailable")
             h = _yf.Ticker("GME")
             cal = h.earnings_dates
             if cal is not None and not cal.empty and "EPS Estimate" in cal.columns:
@@ -2755,14 +2816,14 @@ def _save_bingo_triggers(triggers: dict):
 # ── Gameshire War Room ────────────────────────────────────────────────────────
 @st.cache_data(ttl=1800, show_spinner=False)
 def _cached_run_warroom():
-    if not _GWR_AVAILABLE:
+    if not _GWR_AVAILABLE or _gwr is None:
         return None
     return _gwr.run_warroom()
 
 
 @st.cache_data(ttl=300, show_spinner=False)   # re-check every 5 min
 def _cached_dfv_alert():
-    if not _GWR_AVAILABLE:
+    if not _GWR_AVAILABLE or _gwr is None:
         return []
     return _gwr.get_dfv_new_posts(hours=48)
 
@@ -3048,7 +3109,7 @@ def render_gameshire_warroom() -> None:
     with wt5:
         _wr_category_panel("SOCIAL SENTIMENT",
                            wr["social"]["score"], wr["social"]["signals"])
-        hist = _gwr.db_load_history("social", "Superstonk subscribers", days=30)
+        hist = _gwr.db_load_history("social", "Superstonk subscribers", days=30) if _gwr is not None else pd.DataFrame()
         if not hist.empty and "value_num" in hist.columns:
             st.markdown(section_label("SUPERSTONK SUBSCRIBERS — 30D"), unsafe_allow_html=True)
             fig = go.Figure(go.Scatter(
@@ -3617,25 +3678,33 @@ def _render_analytics_hub(all_df, latest_df) -> None:
     with tabs[0]:
         render_analytics(all_df, latest_df)
     with tabs[1]:
-        _sv.render_score_waterfall(latest_df, CATEGORIES, CATEGORY_WEIGHTS, KNOWN_STUBS) if _SV_AVAILABLE else st.markdown(_html(_sv_err), unsafe_allow_html=True)
+        if _sv is not None: _sv.render_score_waterfall(latest_df, CATEGORIES, CATEGORY_WEIGHTS, KNOWN_STUBS)
+        else: st.markdown(_html(_sv_err), unsafe_allow_html=True)
     with tabs[2]:
-        _sv.render_stress_episodes(all_df, CATEGORIES, CATEGORY_WEIGHTS, KNOWN_STUBS) if _SV_AVAILABLE else st.markdown(_html(_sv_err), unsafe_allow_html=True)
+        if _sv is not None: _sv.render_stress_episodes(all_df, CATEGORIES, CATEGORY_WEIGHTS, KNOWN_STUBS)
+        else: st.markdown(_html(_sv_err), unsafe_allow_html=True)
     with tabs[3]:
         render_signal_history(all_df)
     with tabs[4]:
         render_timeseries(all_df)
     with tabs[5]:
-        _sv.render_cooccurrence(all_df, CATEGORIES) if _SV_AVAILABLE else st.markdown(_html(_sv_err), unsafe_allow_html=True)
+        if _sv is not None: _sv.render_cooccurrence(all_df, CATEGORIES)
+        else: st.markdown(_html(_sv_err), unsafe_allow_html=True)
     with tabs[6]:
-        _sv.render_lead_lag(all_df, CATEGORIES) if _SV_AVAILABLE else st.markdown(_html(_sv_err), unsafe_allow_html=True)
+        if _sv is not None: _sv.render_lead_lag(all_df, CATEGORIES)
+        else: st.markdown(_html(_sv_err), unsafe_allow_html=True)
     with tabs[7]:
-        _sv.render_macro_calendar(all_df, CATEGORIES, CATEGORY_WEIGHTS, KNOWN_STUBS) if _SV_AVAILABLE else st.markdown(_html(_sv_err), unsafe_allow_html=True)
+        if _sv is not None: _sv.render_macro_calendar(all_df, CATEGORIES, CATEGORY_WEIGHTS, KNOWN_STUBS)
+        else: st.markdown(_html(_sv_err), unsafe_allow_html=True)
     with tabs[8]:
-        _sv.render_signal_tape(all_df, CATEGORIES) if _SV_AVAILABLE else st.markdown(_html(_sv_err), unsafe_allow_html=True)
+        if _sv is not None: _sv.render_signal_tape(all_df, CATEGORIES)
+        else: st.markdown(_html(_sv_err), unsafe_allow_html=True)
     with tabs[9]:
-        _sv.render_alert_log(all_df, CATEGORIES) if _SV_AVAILABLE else st.markdown(_html(_sv_err), unsafe_allow_html=True)
+        if _sv is not None: _sv.render_alert_log(all_df, CATEGORIES)
+        else: st.markdown(_html(_sv_err), unsafe_allow_html=True)
     with tabs[10]:
-        _sv.render_metric_drilldown(all_df) if _SV_AVAILABLE else st.markdown(_html(_sv_err), unsafe_allow_html=True)
+        if _sv is not None: _sv.render_metric_drilldown(all_df)
+        else: st.markdown(_html(_sv_err), unsafe_allow_html=True)
 
 
 def _render_intel_hub() -> None:
@@ -3643,13 +3712,15 @@ def _render_intel_hub() -> None:
     with tabs[0]:
         render_sec_filings()
     with tabs[1]:
-        _sv.render_tweet_price() if _SV_AVAILABLE else st.info("signal_views not available")
+        if _sv is not None: _sv.render_tweet_price()
+        else: st.info("signal_views not available")
 
 
 def _render_system_hub(latest_df) -> None:
     tabs = st.tabs(["DATA HEALTH", "OSINT CONFIG", "FULL TABLE"])
     with tabs[0]:
-        _sv.render_data_health() if _SV_AVAILABLE else st.info("signal_views not available")
+        if _sv is not None: _sv.render_data_health()
+        else: st.info("signal_views not available")
     with tabs[1]:
         render_osint_config()
     with tabs[2]:
@@ -3714,10 +3785,10 @@ def main() -> None:
     elif red_n >= 1 or amber_n >= 5: composite = "AMBER"
     else:                             composite = "GREEN"
 
-    deltas  = get_signal_deltas(frames)
-    lookup  = dict(zip(latest_df["Metric"], latest_df["Signal"]))
-    w_score = compute_weighted_score(latest_df, lookup)
-    streaks = _compute_streaks(all_df)
+    deltas              = get_signal_deltas(frames)
+    lookup              = dict(zip(latest_df["Metric"], latest_df["Signal"]))
+    w_score, n_valid, n_total = compute_score_with_coverage(lookup)
+    streaks             = _compute_streaks(all_df)
 
     # Sidebar nav — sets active section, renders threat panel
     active = _render_sidebar(composite, w_score, counts, latest_date)
@@ -3725,11 +3796,14 @@ def main() -> None:
     # ── Persistent header (all tabs) ──────────────────────────────────────────
     render_topbar(latest_date)
     render_ticker(latest_df)
-    render_header(latest_date, counts, composite, w_score)
+    render_header(latest_date, counts, composite, w_score, n_valid, n_total)
     render_dfv_alert()
     systemic_alert = _check_systemic_convergence(lookup)
     if systemic_alert:
         _render_systemic_alert(systemic_alert)
+    na_alarms = _check_category_na_alarms(lookup)
+    if na_alarms:
+        _render_category_na_alarms(na_alarms)
     render_refresh_bar(latest_date)
     st.markdown(_hrule(), unsafe_allow_html=True)
 
