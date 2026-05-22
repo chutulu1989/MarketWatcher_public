@@ -238,7 +238,6 @@ _FETCH_CADENCE: Dict[str, int] = {
     "ofr_fsi":     6,
     "claims":      6,
     "fed_bs":      6,   # H.4.1 weekly
-    "rrp_wow":     6,
     "tga_wow":     6,
     "reserves":    6,
     "jgb_vel":     6,

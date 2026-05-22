@@ -230,11 +230,11 @@ class TestGtCacheTtl:
 
 # ── EDGAR rate-limit guard ────────────────────────────────────────────────────
 class TestEdgarRateLimit:
-    def test_sleep_value_is_half_second(self):
-        """Verify the 0.5s guard constant in get_edgar_going_concern source."""
+    def test_rate_limit_guard_present(self):
+        """Verify EDGAR rate-limit guard: parallel impl uses max_workers=4."""
         import inspect
         src = inspect.getsource(fetchers.get_edgar_going_concern)
-        assert "0.5" in src, "EDGAR rate-limit guard must use 0.5s sleep"
+        assert "max_workers=4" in src, "EDGAR GC must cap concurrency at 4 workers"
 
 
 # ── BLS v2 API upgrade ────────────────────────────────────────────────────────

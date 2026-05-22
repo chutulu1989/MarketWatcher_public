@@ -27,7 +27,11 @@ def _no_real_network(monkeypatch):
     Scorer tests are pure functions and need no HTTP at all.
     DB tests use SQLite in-process — also no HTTP.
     Tests that legitimately need HTTP must explicitly monkeypatch fetchers._session.get.
+
+    Also blocks winotify so Windows notification dialogs never fire during test runs
+    (they interfere with pytest's file-descriptor capture and cause SIGINT).
     """
+    import sys
     import fetchers
 
     def _blocked(*args, **kwargs):
@@ -39,6 +43,8 @@ def _no_real_network(monkeypatch):
     monkeypatch.setattr(fetchers._session, "get", _blocked)
     monkeypatch.setattr(fetchers._session, "post", _blocked)
     fetchers._stale_metrics.clear()
+    # Prevent winotify from loading — its COM calls corrupt pytest's FD capture
+    monkeypatch.setitem(sys.modules, "winotify", None)
 
 
 @pytest.fixture()

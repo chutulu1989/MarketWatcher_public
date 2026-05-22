@@ -70,14 +70,71 @@ def get_baa10y_spread() -> float | None:
 def get_usd_index() -> float | None:
     return get_fred_value("DTWEXBGS")
 
+def _rrp_ops_by_date() -> list:
+    """ON RRP ops grouped by date from NY Fed lastTwoWeeks endpoint.
+    Returns list of {date, total (raw USD), counterparties} sorted ascending."""
+    j = _nyf_json("/api/rp/reverserepo/all/results/lastTwoWeeks.json", {})
+    if not j:
+        return []
+    ops = (j.get("repo") or {}).get("operations") or []
+    if not isinstance(ops, list) or not ops:
+        return []
+    by_date: dict = {}
+    for op in ops:
+        if op.get("operationType") != "Reverse Repo":
+            continue
+        date = op.get("operationDate", "")
+        if not date:
+            continue
+        amt = op.get("totalAmtAccepted")
+        if amt is None:
+            continue
+        try:
+            raw = float(amt)
+        except Exception:
+            continue
+        if date not in by_date:
+            by_date[date] = {"date": date, "total": 0.0, "counterparties": 0}
+        by_date[date]["total"] += raw
+        cpty = op.get("acceptedCpty")
+        if cpty is not None:
+            try:
+                by_date[date]["counterparties"] = max(by_date[date]["counterparties"], int(cpty))
+            except Exception:
+                pass
+    return sorted(by_date.values(), key=lambda x: x["date"])
+
+
 def get_rrp_total_and_counterparties() -> Dict[str, Any]:
-    out: Dict[str, Any] = {"rrp_total": None, "rrp_counterparties": None}
+    """ON RRP total accepted (USD) and counterparty count.
+    Primary: NY Fed lastTwoWeeks (same-day). FRED fallback: RRPONTSYD."""
+    out: Dict[str, Any] = {
+        "rrp_total": None, "rrp_counterparties": None,
+        "rrp_1d_delta": None, "rrp_wow_pct": None,
+    }
+    ops = _rrp_ops_by_date()
+    if ops:
+        latest = ops[-1]
+        out["rrp_total"] = latest["total"]
+        if latest["counterparties"]:
+            out["rrp_counterparties"] = latest["counterparties"]
+        if len(ops) >= 2:
+            out["rrp_1d_delta"] = latest["total"] - ops[-2]["total"]
+        if len(ops) >= 6:
+            wow_ref = ops[-6]["total"]
+            if wow_ref:
+                out["rrp_wow_pct"] = (latest["total"] / wow_ref - 1.0) * 100.0
+        _log_fetch_ok("NYFed:RRP")
+        return out
+    # FRED fallback
+    _stale_metrics.add("RRP total & counterparties")
     if not fred:
         return out
     try:
         rrp = fred.get_series("RRPONTSYD", observation_start=recent_days(14))
-        val_billions = last_value(rrp)   # RRPONTSYD is in Billions of Dollars on FRED
+        val_billions = last_value(rrp)
         out["rrp_total"] = None if val_billions is None else val_billions * 1e9
+        _log_fetch_ok("FRED:RRPONTSYD")
     except Exception as exc:
         _log_fetch_error("FRED:RRPONTSYD", exc)
     for candidate in ["RRPONTSYCN", "RRPONTSYDCOUNT", "RRPONTSYCT", "RRPONTSYCP"]:
@@ -107,7 +164,25 @@ def get_sofr_effr_spread_bps() -> Optional[float]:
         return None
 
 def get_srf_usage_total() -> Optional[float]:
-    """Standing Repo Facility usage (total accepted, USD) for the latest op day."""
+    """Standing Repo Facility usage (total accepted, USD) for the latest op day.
+    Primary: documented /api/rp/repo endpoint (Full Allotment = SRF)."""
+    j = _nyf_json("/api/rp/repo/all/results/latest.json", {})
+    if j:
+        ops = (j.get("repo") or {}).get("operations") or []
+        if isinstance(ops, list) and ops:
+            total = 0.0
+            found = False
+            for op in ops:
+                amt = op.get("totalAmtAccepted")
+                if amt is not None:
+                    try:
+                        total += float(amt)
+                        found = True
+                    except Exception:
+                        pass
+            if found:
+                return total
+    # Legacy guessed paths as fallback
     start, end = _last_bdays(14)
     candidates = [
         ("/api/repo/srf/results/search.json",   {"startDate": start, "endDate": end}),
@@ -162,6 +237,15 @@ def get_vix_futures_m1_m2() -> Dict[str, Optional[float]]:
     return out
 
 def _nyf_sec_lending_ops(days_back: int) -> list:
+    """Fetch SOMA securities lending ops. Primary: documented lastTwoWeeks endpoint."""
+    j = _nyf_json("/api/seclending/all/results/summary/lastTwoWeeks.json", {})
+    if j:
+        ops = (j.get("seclending") or {}).get("operations") or []
+        if isinstance(ops, list) and ops:
+            lending = [o for o in ops if o.get("operationType") == "Securities Lending"]
+            if lending:
+                return lending
+    # Legacy guessed paths as fallback
     start, end = _last_bdays(days_back)
     candidates = [
         ("/api/soma/securitieslending/results/search.json",    {"startDate": start, "endDate": end}),
@@ -180,7 +264,8 @@ def _nyf_sec_lending_ops(days_back: int) -> list:
 
 
 def _nyf_sec_lending_val(op: dict) -> Optional[float]:
-    for fld in ("totalAmtAccepted", "totalAccepted", "total_accepted", "accepted", "amount"):
+    for fld in ("totalParAmtAccepted", "totalAmtAccepted", "totalAccepted",
+                "total_accepted", "accepted", "amount"):
         raw = op.get(fld)
         if raw is not None:
             try:
@@ -538,7 +623,14 @@ def get_fed_bs_wow_delta() -> Optional[float]:
         return None
 
 def get_rrp_wow_delta() -> Optional[float]:
-    """WoW change in ON RRP (RRPONTSYD, billions USD). Large negative = cash draining."""
+    """WoW change in ON RRP (USD, ~5 business days). Primary: NY Fed. FRED fallback."""
+    ops = _rrp_ops_by_date()
+    if len(ops) >= 6:
+        return ops[-1]["total"] - ops[-6]["total"]
+    if ops and len(ops) >= 2:
+        return ops[-1]["total"] - ops[0]["total"]
+    # FRED fallback (weekly cadence, ~1 day lag)
+    _stale_metrics.add("RRP weekly velocity")
     if not fred:
         return None
     try:
@@ -916,8 +1008,26 @@ def get_skew_slope() -> Optional[float]:
         return None
 
 
+def _cme_jpy_front_expiry() -> dt.date:
+    """Third Wednesday of the next CME JPY quarterly expiry (Mar/Jun/Sep/Dec).
+    Returns the first quarterly expiry that is more than 10 days away — avoids
+    the near-expiry window where forward points are too small to annualize cleanly."""
+    today = _today()
+    for year_offset in range(2):
+        year = today.year + year_offset
+        for month in [3, 6, 9, 12]:
+            d = dt.date(year, month, 1)
+            first_wed = d + dt.timedelta(days=(2 - d.weekday()) % 7)
+            third_wed = first_wed + dt.timedelta(days=14)
+            if (third_wed - today).days > 10:
+                return third_wed
+    return today + dt.timedelta(days=90)
+
+
 def get_cip_proxy_bps() -> Optional[float]:
-    """CIP deviation proxy using CME JPY futures (6J=F). Negative = dollar scarcity."""
+    """CIP deviation proxy using CME JPY futures (6J=F). Negative = dollar scarcity.
+    Annualizes using actual days to front-month expiry to avoid the near-expiry bias
+    that inflates the deviation when the contract has < 1 month of carry embedded."""
     try:
         spot_h = yf.Ticker("JPY=X").history(period="5d", auto_adjust=False)["Close"].dropna()
         if spot_h.empty:
@@ -930,7 +1040,10 @@ def get_cip_proxy_bps() -> Optional[float]:
         if jpy_futures <= 0:
             return None
         usdjpy_fwd = 1.0 / jpy_futures
-        fwd_premium_pct = (usdjpy_fwd / usdjpy_spot - 1.0) * 4.0 * 100
+        expiry = _cme_jpy_front_expiry()
+        days_to_expiry = max((expiry - _today()).days, 1)
+        annualization = 365.0 / days_to_expiry
+        fwd_premium_pct = (usdjpy_fwd / usdjpy_spot - 1.0) * annualization * 100
         us3m = get_fred_value("DTB3", lookback_days=10)
         jp3m = get_fred_value("IRSTCI01JPM156N", lookback_days=60)
         if us3m is None or jp3m is None:

@@ -9,7 +9,7 @@ requires-python = ">=3.11"
 
 [tool.pytest.ini_options]
 testpaths   = ["tests"]
-addopts     = "-q --tb=short"
+addopts     = "-q --tb=short -s -m 'not slow'"
 markers     = [
     "slow: marks tests as slow (deselect with -m 'not slow')",
     "integration: requires live network or real DB",
