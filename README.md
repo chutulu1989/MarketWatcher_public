@@ -1,6 +1,6 @@
 # MarketWatcher
 
-**MarketWatcher** is an OSINT-grade market stress monitoring dashboard for retail investors and independent macro analysts. It aggregates ~90 live metrics across 13 categories — spanning repo plumbing, credit spreads, yield curve dynamics, volatility surfaces, carry trades, institutional positioning, and alternative data signals — into a single RED / AMBER / GREEN stress score updated on demand.
+**MarketWatcher** is an OSINT-grade market stress monitoring dashboard for retail investors and independent macro analysts. It aggregates ~90 live metrics across 15 categories — spanning repo plumbing, credit spreads, yield curve dynamics, volatility surfaces, carry trades, institutional positioning, and alternative data signals — into a single RED / AMBER / GREEN stress score updated on demand.
 
 The goal: give a solo analyst the same signal surface a macro hedge fund's morning risk report covers, using only free or low-cost public data sources.
 
@@ -11,16 +11,15 @@ The goal: give a solo analyst the same signal surface a macro hedge fund's morni
 | Layer | Tool | Purpose |
 |---|---|---|
 | Data collection | `market_dashboard.py` | CLI orchestrator — parallel-fetches all sources, scores, writes to SQLite |
-| Live dashboard | `dashboard/app.py` | Streamlit UI — 19 tabs, factor-weighted composite score, SITREP narrative, NYSE market clock |
+| Live dashboard | `dashboard/app.py` | Streamlit UI — hub-based navigation, factor-weighted composite score, SITREP narrative, NYSE market clock |
 | Analytics views | `dashboard/signal_views.py` | 10 analytics/viz tabs (signal tape, waterfall, lead-lag, data health, etc.) |
-| GME War Room | `dashboard/gme_warroom.py` | Gameshire thesis monitoring (opt-in via `ENABLE_GME_WARROOM=1`) |
 | Alerts | `alerts.py` | Post-scan SMTP email + Windows desktop toast when RED count ≥ threshold |
 | Anomaly detection | `tools/anomaly.py` | Rolling z-score anomaly detector + optional NetworkX co-movement graph |
 | Historical analysis | `tools/historical_backfill.py` | Bulk-loads FRED/CFTC history into the DB |
 | Signal validation | `tools/backtest.py` | Backtests stress signals against forward SPY returns |
 | Database | `db.py` | SQLite schema, helpers, signal validator, integrity check |
 | Scoring engine | `scorers.py` | 93+ pure scoring functions (no I/O) |
-| Data fetchers | `fetchers.py` | 105+ HTTP/API fetchers with fallback chains |
+| Data fetchers | `fetchers/` | HTTP/API fetchers with fallback chains, split by domain |
 | Threshold config | `thresholds.yaml` | YAML-driven signal thresholds — single source of truth |
 
 ---
@@ -30,15 +29,31 @@ The goal: give a solo analyst the same signal surface a macro hedge fund's morni
 ```
 market_dashboard.py (orchestrator)
     ├── _parallel_fetch()    — all 89 get_*() calls run concurrently (ThreadPoolExecutor)
-    ├── fetchers.py          — all get_*() HTTP fetchers + impure scorers
-    ├── scorers.py           — all pure score_*() functions
-    ├── db.py                — SQLite I/O, Signal dataclass, helpers
-    └── config.py            — threshold loader (thresholds.yaml → _t() fallback)
+    ├── fetchers/            — domain-split HTTP/API fetchers with fallback chains
+    │   ├── __init__.py      — re-exports all get_*() functions
+    │   ├── _rates.py        — FRED, Yahoo Finance, NY Fed, CME, Treasury
+    │   ├── _edgar.py        — SEC EDGAR (going concern, Form 4, FTD)
+    │   ├── _osint.py        — Google Trends, RSS/NLP, alt-data sources
+    │   └── _config.py       — OSINT config loader/saver
+    ├── scorers.py           — all pure score_*() functions, no I/O
+    ├── db.py                — SQLite I/O, MetricValue dataclass, helpers
+    └── thresholds.yaml      — threshold definitions with calibration rationale
 
 dashboard/                   (Streamlit UI — reads SQLite DB; no dep on market_dashboard)
-    ├── app.py               — 19-tab UI, sidebar nav, composite score, SITREP, NYSE clock
-    ├── signal_views.py      — analytics tabs: signal tape, waterfall, co-occurrence, etc.
-    └── gme_warroom.py       — Gameshire thesis monitoring (ENABLE_GME_WARROOM=1)
+    ├── app.py               — thin entry point: page config + imports + sidebar + main()
+    ├── _constants.py        — OB palette, SIG_* maps, CATEGORIES, weights, staleness
+    ├── _html.py             — HTML/CSS utility helpers (_html, badge, dot, corners, etc.)
+    ├── _compute.py          — pure data transforms (score history, streaks, divergence)
+    ├── _css.py              — inject_css() — all global Streamlit styling
+    ├── _boot.py             — render_boot_sequence(), pytest integration
+    ├── _clock.py            — NYSE market clock, holiday calendar, quad-witch detection
+    ├── _data.py             — load_data() + _load_sec_entities() with @st.cache_data
+    ├── _overview.py         — category grid, topbar, header, systemic alerts
+    ├── _analytics.py        — charts, signal history, movers, pattern detection
+    ├── _sitrep.py           — SITREP narrative, confidence, calibration panel
+    ├── _gme_panels.py       — SEC filings viewer, full metrics table
+    ├── _osint_view.py       — OSINT config panel (Google Trends terms, source toggles)
+    └── signal_views.py      — 10 analytics/viz tabs (waterfall, co-occurrence, etc.)
 
 tools/
     ├── anomaly.py           — z-score anomaly detector + co-movement graph
@@ -48,29 +63,17 @@ tools/
     └── flow_to_fetcher.py   — mitmproxy capture → fetcher scaffolding
 ```
 
-### Dashboard tabs
+### Dashboard navigation
 
-| # | Tab | Description |
-|---|-----|-------------|
-| 1 | DASHBOARD | Live category grid — signal badges, deltas, staleness labels |
-| 2 | SIGNAL HISTORY | Heatmap tape of all metrics across all scan dates |
-| 3 | TIME SERIES | Interactive per-metric sparkline charts |
-| 4 | ANALYTICS | RSI, z-score distribution, signal streaks, regime charts |
-| 5 | SITREP / ANALYSIS | Narrative stress report with condition-triggered paragraphs |
-| 6 | SEC FILINGS | GME SEC filings viewer |
-| 7 | FULL TABLE | Raw sortable table of all latest signals |
-| 8 | GAMESHIRE WAR ROOM | GME thesis monitoring (requires `ENABLE_GME_WARROOM=1`) |
-| 9 | OSINT CONFIG | Live editor for Google Trends terms and OSINT source toggles |
-| 10 | SIGNAL TAPE | Plotly heatmap of signal levels over time |
-| 11 | ALERT LOG | Chronological log of RED/AMBER threshold crossings |
-| 12 | STRESS EPISODES | Annotated timeline of stress regime clusters |
-| 13 | TWEET × PRICE | Overlay tweet sentiment vs GME price |
-| 14 | MACRO CALENDAR | FOMC dates + key events overlaid on composite score |
-| 15 | CO-OCCURRENCE | Heatmap of how often metric pairs co-trigger RED simultaneously |
-| 16 | SCORE WATERFALL | Waterfall chart of per-category weighted score contribution |
-| 17 | LEAD / LAG | Cross-correlation grid: which metrics lead/lag others |
-| 18 | DATA HEALTH | Fetch error log, source uptime, API key status |
-| 19 | METRIC DRILL-DOWN | Per-metric deep dive: history chart, signal distribution, raw values |
+The sidebar dispatches to six hub sections:
+
+| Hub | Sub-tabs | Description |
+|---|---|---|
+| **DASHBOARD** | — | Live category grid — signal badges, deltas, staleness labels; sector movers |
+| **SITREP / ANALYSIS** | — | Narrative stress report with condition-triggered paragraphs, confidence meter, calibration panel |
+| **ANALYTICS** | OVERVIEW · SCORE WATERFALL · STRESS EPISODES · SIGNAL HISTORY · TIME SERIES · CO-OCCURRENCE · LEAD/LAG · MACRO CALENDAR · SIGNAL TAPE · ALERT LOG · METRIC DRILL-DOWN | Full suite of interactive charts and regime analysis |
+| **INTEL** | SEC FILINGS | EDGAR SEC filings viewer |
+| **SYSTEM** | DATA HEALTH · OSINT CONFIG · FULL TABLE | Fetch error log, API key status, OSINT source toggles, raw sortable metrics table |
 
 The sidebar includes a live **NYSE market clock** (ET time, OPEN / PRE-MKT / AFTER-HRS / CLOSED status with countdown) plus alerts for NYSE holidays, quad-witching Fridays, and monthly OPEX days.
 
@@ -107,13 +110,14 @@ The **composite stress score** is factor-weighted across categories. Categories 
 | JPY / CARRY | 1.5 |
 | MACRO INDICES | 1.5 |
 | COMMODITIES | 1.5 |
-| INSIDER / FLOW | 1.5 |
 | CFTC COT | 1.0 |
 | TSY INTERNALS | 1.0 |
 | FED / LIQUIDITY | 1.0 |
 | EQUITY BREADTH | 1.0 |
 | ADVANCED | 1.0 |
 | OSINT / ALT DATA | 0.3 |
+| CONTEXT SIGNALS | 0.0 *(display-only)* |
+| CURIOSITIES | 0.0 *(display-only)* |
 
 ---
 
@@ -134,7 +138,6 @@ Repo market health and Federal Reserve liquidity plumbing.
 | OBFR–EFFR spread | FRED | bps |
 | TGA balance | FRED | USD |
 | Bank reserves (WRESBAL) | FRED | USD |
-| Exchange microstructure | Polygon/FINRA | flags |
 
 ### VOLATILITY / TAIL
 Options market stress and tail-risk pricing.
@@ -149,8 +152,6 @@ Options market stress and tail-risk pricing.
 | MOVE/VIX ratio | computed | ratio |
 | Vol risk premium (VIX/RV) | Yahoo Finance | ratio |
 | SPX skew slope | Yahoo Finance | vol pts |
-| SPY put/call ratio | Yahoo Finance | ratio |
-| Bank stress proxy (XLF IV/RV) | Yahoo Finance + FRED | ratio |
 
 ### RATES / YIELD CURVE
 Yield curve shape, real rates, and policy expectations.
@@ -164,6 +165,7 @@ Yield curve shape, real rates, and policy expectations.
 | 30Y Mortgage–10Y spread | FRED | bps |
 | TLT & UST10y intraday | Yahoo Finance | mixed |
 | Rate expectations (SOFR/FedWatch) | FRED + CME | bps |
+| FRA-OIS proxy (SOFR90-EFFR) | FRED | bps |
 | Cuts priced in (3M) | FRED | # cuts |
 
 ### CREDIT / SPREADS
@@ -179,8 +181,8 @@ Corporate and sovereign credit stress.
 | CCC/BB OAS ratio | FRED | ratio |
 | C&I loan tightening | FRED | %net |
 | Euro HY OAS | FRED | % |
-| EMB–LQD 1M return spread | Yahoo Finance | % |
 | FDIC bank failures (90d) | FDIC | count |
+| Bank stress proxy (XLF IV/RV) | Yahoo Finance + FRED | ratio |
 
 ### JPY / CARRY
 Yen carry trade dynamics and global carry unwind risk.
@@ -194,7 +196,7 @@ Yen carry trade dynamics and global carry unwind risk.
 | Nikkei 225 (carry proxy) | Yahoo Finance | % change |
 | EUR/JPY (broad yen signal) | Yahoo Finance | % change |
 | USD index (DTWEXBGS) | FRED | index |
-| CIP deviation (USD/JPY) | Yahoo Finance + FRED | bps |
+| Cross-currency basis | *DATA GAP* | bps |
 
 ### MACRO INDICES
 Composite financial conditions indices.
@@ -205,9 +207,7 @@ Composite financial conditions indices.
 | STLFSI4 (financial stress) | FRED | index |
 | OFR Financial Stress Index | OFR | index |
 | ANFCI (adj. fin. conditions) | FRED | index |
-| KCFSI (Kansas City FSI) | FRED | index |
 | Earnings revision breadth | Yahoo Finance | fraction |
-| TSA throughput WoW% | TSA | % |
 
 ### FED / LIQUIDITY
 Federal Reserve balance sheet velocity.
@@ -230,6 +230,8 @@ Treasury market microstructure and demand health.
 | Auction health: 30Y | Treasury | BTC / indirect% |
 | Auction tail (2Y/10Y/30Y) | Treasury | bps |
 | UST repo fails | NY Fed | USD/day |
+| Primary dealer net UST | *DATA GAP* | USD |
+| FINRA ATS dark pool share | *DATA GAP* | % volume |
 
 ### CFTC COT
 Large-speculator positioning with directional stress logic.
@@ -249,6 +251,8 @@ Source: CFTC Commitments of Traders (Socrata API). Full 156-week history via pag
 | Metric | Source | Unit |
 |---|---|---|
 | Equity breadth (RSP/SPY & IWM/SPY) | Yahoo Finance | ratio |
+| SPY put/call ratio | Yahoo Finance | ratio |
+| FINRA short ratio (S&P basket) | FINRA | % |
 
 ### COMMODITIES
 
@@ -263,12 +267,9 @@ Source: CFTC Commitments of Traders (Socrata API). Full 156-week history via pag
 
 | Metric | Source | Unit |
 |---|---|---|
+| EMB–LQD 1M return spread | Yahoo Finance | % |
+| CIP deviation (USD/JPY) | Yahoo Finance + FRED | bps |
 | Initial jobless claims | FRED | persons |
-| Power grid demand YoY (EIA) | EIA | % YoY |
-| BTC perp funding rate | Binance | bps ann. |
-| Zillow rent vs CPI shelter lead | Zillow / FRED | YoY % |
-| FINRA ATS dark pool share | FINRA OTC Transparency | % volume |
-| FINRA short ratio (S&P basket) | FINRA | % |
 
 ### OSINT / ALT DATA
 Non-traditional signals and leading indicators.
@@ -283,17 +284,26 @@ Non-traditional signals and leading indicators.
 | Withheld tax receipts WoW% | Treasury DTS | % |
 | Google Trends stress signal | Google Trends | z-score |
 | CFPB bank complaint surge | CFPB API | WoW% |
-| GME FTD daily | SEC | shares |
+| Zillow rent vs CPI shelter lead | Zillow / FRED | YoY % |
+| Power grid demand YoY (EIA) | EIA | % YoY |
 
-### INSIDER / FLOW
+### CONTEXT SIGNALS
+Display-only — lagged institutional signals; excluded from composite score.
 
 | Metric | Source | Unit |
 |---|---|---|
-| Congressional trading clusters | Capitol Trades / Quiverquant | count |
+| Congressional trading clusters | Capitol Trades | count |
 | Form 4 insider clusters | SEC EDGAR | count |
-| RC/DFV/Burry tweet watch | Nitter / RSS | posts/24h |
-| StockTwits GME bullish% | StockTwits | % |
-| GitHub GME commits (30d) | GitHub API | count |
+
+### CURIOSITIES
+Display-only — unconventional leading indicators; excluded from composite score.
+
+| Metric | Source |
+|---|---|
+| KCFSI (Kansas City FSI) | FRED |
+| BTC perp funding rate | Binance |
+| TSA throughput WoW% | TSA |
+| Men's Underwear Index (HBI) | Yahoo Finance |
 
 ---
 
@@ -306,15 +316,13 @@ Non-traditional signals and leading indicators.
 | **Yahoo Finance** | VIX, SKEW, VVIX, equity prices, FX, ETF ratios | Free, no key |
 | **CFTC** (Socrata) | COT large-speculator positioning (5 contracts, 156 weeks) | Free, no key |
 | **Treasury / fiscaldata** | TGA daily balance, auction results, DTS withholding | Free, no key |
-| **SEC EDGAR** | Going concern filings, auditor surge, Form 4 insider clusters, FTD | Free, no key |
+| **SEC EDGAR** | Going concern filings, auditor surge, Form 4 insider clusters | Free, no key |
 | **CFPB** | Consumer bank complaint counts | Free, no key |
 | **Binance** | BTC perpetual funding rate | Free, no key |
 | **Google Trends** | Search interest for stress terms (bank run, margin call, etc.) | Free, no key |
 | **Zillow** | Zillow Observed Rent Index (ZORI) | Free, no key |
-| **FINRA OTC Transparency** | ATS dark pool share of US equity volume (weekly) | Free, no key |
 | **FINRA** | Short volume ratio (S&P basket) | Free, scraper |
 | **CME FedWatch** | Implied rate cuts (3M horizon) | Free, scraper |
-| **DeFiLlama** | DeFi TVL | Free, no key |
 | **TSA** | Checkpoint throughput | Free, no key |
 | **FDIC** | Bank failure list | Free, no key |
 | **EIA** | Cushing inventory, power grid demand | Free, API key required |
@@ -358,7 +366,7 @@ streamlit run dashboard/app.py
 run_dashboard.bat
 ```
 
-The scan runs all 89 data fetchers in parallel via `ThreadPoolExecutor` (configurable via `FETCH_WORKERS` env var, default 20). A full scan typically completes in 20–40s depending on network latency.
+The scan runs all fetchers in parallel via `ThreadPoolExecutor` (configurable via `FETCH_WORKERS` env var, default 20). A full scan typically completes in 20–40s depending on network latency.
 
 The dashboard shows a guided onboarding screen if no scan data exists yet.
 
@@ -455,22 +463,38 @@ Scorers fall back to hardcoded defaults if the yaml is missing, so the system wo
 MarketWatcher/
 ├── market_dashboard.py      # CLI orchestrator — parallel fetch + score + DB write
 ├── alerts.py                # Post-scan alert dispatcher (SMTP email + Windows toast)
-├── fetchers.py              # All HTTP/API data fetchers (105+ get_*() functions)
 ├── scorers.py               # Pure scoring functions, no I/O (93+ score_*() functions)
-├── db.py                    # SQLite schema, Signal dataclass, helpers, integrity check
-├── config.py                # Threshold loader (thresholds.yaml → _t())
+├── db.py                    # SQLite schema, MetricValue dataclass, helpers, integrity check
 ├── thresholds.yaml          # Signal threshold definitions with calibration rationale
 ├── osint_config.json        # Google Trends terms, OSINT source toggles
 ├── requirements.txt         # Runtime Python dependencies
 ├── requirements-dev.txt     # Dev/test dependencies (pytest, pytest-cov)
 ├── .env.example             # Template for .env — copy and fill in keys
-├── pyproject.toml           # pytest + coverage config (≥80% gate on scorers/db/market_dashboard)
+├── pyproject.toml           # pytest + coverage config
 ├── run_dashboard.bat        # Windows launcher for Streamlit
 │
+├── fetchers/
+│   ├── __init__.py          # Re-exports all get_*() functions
+│   ├── _rates.py            # FRED, Yahoo Finance, NY Fed, CME, Treasury fetchers
+│   ├── _edgar.py            # SEC EDGAR (going concern, Form 4)
+│   ├── _osint.py            # Google Trends, RSS/NLP, alt-data fetchers
+│   └── _config.py           # OSINT config loader/saver
+│
 ├── dashboard/
-│   ├── app.py               # 19-tab Streamlit UI — composite score, SITREP, NYSE clock
-│   ├── signal_views.py      # 10 analytics/viz tabs
-│   └── gme_warroom.py       # GME thesis war room (ENABLE_GME_WARROOM=1)
+│   ├── app.py               # Entry point: page config + imports + sidebar + main()
+│   ├── _constants.py        # OB palette, CATEGORIES, weights, staleness config
+│   ├── _html.py             # HTML helper utilities
+│   ├── _compute.py          # Pure data transforms (score history, streaks, etc.)
+│   ├── _css.py              # inject_css() — all global Streamlit styling
+│   ├── _boot.py             # Boot sequence + pytest integration
+│   ├── _clock.py            # NYSE market clock, holiday/OPEX calendar
+│   ├── _data.py             # load_data() with @st.cache_data
+│   ├── _overview.py         # Category grid, topbar, header, systemic alerts
+│   ├── _analytics.py        # Charts, signal history, movers, pattern detection
+│   ├── _sitrep.py           # SITREP narrative, confidence, calibration
+│   ├── _gme_panels.py       # SEC filings viewer, full metrics table
+│   ├── _osint_view.py       # OSINT config panel
+│   └── signal_views.py      # 10 analytics/viz tabs (waterfall, co-occurrence, etc.)
 │
 ├── tools/
 │   ├── anomaly.py           # Rolling z-score anomaly detector + co-movement graph
@@ -481,13 +505,14 @@ MarketWatcher/
 │
 ├── tests/
 │   ├── conftest.py          # Shared fixtures (tmp_db, network block)
-│   ├── test_scorers.py      # 560+ scorer unit tests (RED/AMBER/GREEN/N/A boundaries)
+│   ├── test_scorers.py      # 425+ scorer unit tests (RED/AMBER/GREEN/N/A boundaries)
 │   ├── test_orchestration.py # _run() smoke tests, DB persistence, lock mechanism
 │   ├── test_fetchers.py     # Fetcher unit tests (Stooq JGB, EDGAR, GT, Zillow, BLS)
 │   ├── test_signal_views.py # Signal view helper tests
 │   ├── test_thresholds.py   # YAML structure + config-wired scorer tests
 │   ├── test_db.py           # DB helper tests
-│   └── test_helpers.py      # Utility function tests
+│   ├── test_helpers.py      # Utility function tests
+│   └── test_backfill.py     # Historical backfill tests
 │
 └── data/        # Gitignored — CSV snapshots, GT/Zillow caches
 └── reports/     # Gitignored — Markdown + JSON reports, anomaly/backtest outputs
@@ -499,22 +524,23 @@ MarketWatcher/
 ## Testing
 
 ```bash
-py -m pytest                    # run all 583 tests (~2.5s, fully offline)
-py -m pytest --cov              # with coverage report (≥96% on scorers/db/market_dashboard)
+py -m pytest                    # run all 589 tests (~2.5s, fully offline)
+py -m pytest --cov              # with coverage report
 py -m pytest tests/test_scorers.py        # scorer boundaries only
 py -m pytest tests/test_orchestration.py  # _run() integration smoke tests
 ```
 
-The suite runs entirely offline — all network calls are blocked via a `_no_real_network` autouse fixture in `conftest.py`. All 89 `get_*` functions are stubbed with null values. A temporary SQLite DB is used per test session — no production state is touched.
+The suite runs entirely offline — all network calls are blocked via a `_no_real_network` autouse fixture in `conftest.py`. All `get_*` functions are stubbed with null values. A temporary SQLite DB is used per test session — no production state is touched.
 
 Test files:
-- `test_scorers.py` — per-scorer RED/AMBER/GREEN/N/A boundary tests (560+)
+- `test_scorers.py` — per-scorer RED/AMBER/GREEN/N/A boundary tests (425+)
 - `test_orchestration.py` — `_run()` smoke tests, CSV/MD/log output, DB persistence, lock mechanism
 - `test_fetchers.py` — fetcher unit tests: Stooq JGB, OFR FSI, EDGAR, Google Trends, Zillow, BLS
 - `test_signal_views.py` — signal view helpers and `_SIG_*` constant tests
 - `test_thresholds.py` — YAML threshold structure and config-wired scorer integration
 - `test_db.py` — SQLite schema, helper functions, integrity check
 - `test_helpers.py` — utility functions
+- `test_backfill.py` — historical backfill loader tests
 
 ---
 
@@ -535,8 +561,8 @@ Set `DB_INTEGRITY_CHECK=1` in `.env` to run `PRAGMA integrity_check` and `PRAGMA
 ## Limitations
 
 - **Coincident, not leading**: the composite stress score fires when stress is already present, not before. Use it for situational awareness, not as an entry/exit signal.
-- **One permanent data gap**: `Cross-currency basis` (USD/JPY 3M and EUR/USD basis swaps) requires Bloomberg or Refinitiv — no free equivalent exists. Shown as a DATA-GAP stub in the dashboard.
-- **Rate limits**: Google Trends uses exponential backoff (30s/60s/120s) and a 12-hour cache. Reddit and some scrapers fall back gracefully when throttled.
+- **Permanent data gaps**: Three metrics are shown as DATA-GAP stubs — `Cross-currency basis` (requires Bloomberg/Refinitiv), `FINRA ATS dark pool share` (requires FINRA paid feed), and `Primary dealer net UST` (NY Fed PD stats endpoint intermittently unavailable).
+- **Rate limits**: Google Trends uses exponential backoff (30s/60s/120s) and a 12-hour cache. Some scrapers fall back gracefully when throttled.
 - **NLP models**: news sentiment uses VADER by default. FinBERT (`ProsusAI/finbert`) is used when the `transformers` package is installed — significantly better for financial text.
 - **RSS credibility**: news sentiment is credibility-weighted (FT/WSJ/DJ at 3×, aggregators at 0.5×) with title-level deduplication across feeds.
 
