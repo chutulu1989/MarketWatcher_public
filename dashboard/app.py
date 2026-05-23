@@ -73,10 +73,7 @@ from dashboard._analytics import (
     render_analytics, render_movers, render_signal_history, render_timeseries,
 )
 from dashboard._sitrep      import render_analysis
-from dashboard._gme_panels  import (
-    render_gme_panel, render_gme_financials, render_sec_filings, render_table,
-)
-from dashboard._warroom_view import render_dfv_alert, render_gameshire_warroom
+from dashboard._gme_panels  import render_sec_filings, render_table
 from dashboard._osint_view   import render_osint_config
 
 # CSS->_css.py | Boot->_boot.py | Clock->_clock.py | Data->_data.py
@@ -187,12 +184,7 @@ def _render_analytics_hub(all_df, latest_df) -> None:
 
 
 def _render_intel_hub() -> None:
-    tabs = st.tabs(["SEC FILINGS", "TWEET × PRICE"])
-    with tabs[0]:
-        render_sec_filings()
-    with tabs[1]:
-        if _sv is not None: _sv.render_tweet_price()
-        else: st.info("signal_views not available")
+    render_sec_filings()
 
 
 def _render_system_hub(latest_df) -> None:
@@ -208,9 +200,7 @@ def _render_system_hub(latest_df) -> None:
 
 # ── Dashboard tab (default overview) ─────────────────────────────────────────
 def _render_dashboard_tab(latest_df, deltas, streaks) -> None:
-    """Renders the full signal grid, GME panel, and movers — DASHBOARD tab only."""
     render_category_grid(latest_df, deltas, streaks)
-    render_gme_panel()
     render_movers(deltas, latest_df)
     st.markdown(_hrule(), unsafe_allow_html=True)
 
@@ -276,7 +266,6 @@ def main() -> None:
     render_topbar(latest_date)
     render_ticker(latest_df)
     render_header(latest_date, counts, composite, w_score, n_valid, n_total)
-    render_dfv_alert()
     systemic_alert = _check_systemic_convergence(lookup)
     if systemic_alert:
         _render_systemic_alert(systemic_alert)
@@ -293,7 +282,6 @@ def main() -> None:
         "ANALYTICS":          lambda: _render_analytics_hub(all_df, latest_df),
         "INTEL":              lambda: _render_intel_hub(),
         "SYSTEM":             lambda: _render_system_hub(latest_df),
-        "GAMESHIRE WAR ROOM": lambda: render_gameshire_warroom(),
     }
     try:
         _NAV_DISPATCH.get(active or "DASHBOARD", lambda: None)()
