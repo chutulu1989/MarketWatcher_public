@@ -1008,10 +1008,13 @@ def get_skew_slope() -> Optional[float]:
         return None
 
 
-def _cme_jpy_front_expiry() -> dt.date:
-    """Third Wednesday of the next CME JPY quarterly expiry (Mar/Jun/Sep/Dec).
-    Returns the first quarterly expiry that is more than 10 days away — avoids
-    the near-expiry window where forward points are too small to annualize cleanly."""
+_CME_MONTH_CODES = {3: "H", 6: "M", 9: "U", 12: "Z"}
+
+
+def _cme_jpy_target_expiry(min_days: int = 45) -> dt.date:
+    """Return the first CME JPY quarterly expiry (Mar/Jun/Sep/Dec) at least min_days
+    away. Using 45 days avoids near-expiry amplification: a 25-day contract has a
+    14.6x annualization factor that turns a 0.1% spread noise into ~150 bps error."""
     today = _today()
     for year_offset in range(2):
         year = today.year + year_offset
@@ -1019,29 +1022,47 @@ def _cme_jpy_front_expiry() -> dt.date:
             d = dt.date(year, month, 1)
             first_wed = d + dt.timedelta(days=(2 - d.weekday()) % 7)
             third_wed = first_wed + dt.timedelta(days=14)
-            if (third_wed - today).days > 10:
+            if (third_wed - today).days > min_days:
                 return third_wed
     return today + dt.timedelta(days=90)
 
 
 def get_cip_proxy_bps() -> Optional[float]:
-    """CIP deviation proxy using CME JPY futures (6J=F). Negative = dollar scarcity.
-    Annualizes using actual days to front-month expiry to avoid the near-expiry bias
-    that inflates the deviation when the contract has < 1 month of carry embedded."""
+    """CIP deviation proxy using CME JPY futures. Negative = dollar scarcity.
+    Uses the first quarterly contract with ≥45 days to expiry to keep the
+    annualization factor ≤8x and prevent near-expiry noise amplification."""
     try:
         spot_h = yf.Ticker("JPY=X").history(period="5d", auto_adjust=False)["Close"].dropna()
         if spot_h.empty:
             return None
         usdjpy_spot = float(spot_h.iloc[-1])
-        fwd_h = yf.Ticker("6J=F").history(period="5d", auto_adjust=False)["Close"].dropna()
+
+        expiry = _cme_jpy_target_expiry(min_days=45)
+        days_to_expiry = max((expiry - _today()).days, 1)
+        mc = _CME_MONTH_CODES.get(expiry.month, "")
+        yr = str(expiry.year)[2:]
+        specific = f"6J{mc}{yr}.CME"
+
+        fwd_h = pd.Series(dtype=float)
+        for tkr in (specific, "6J=F"):
+            try:
+                h = yf.Ticker(tkr).history(period="5d", auto_adjust=False)["Close"].dropna()
+                if not h.empty:
+                    fwd_h = h
+                    if tkr == "6J=F":
+                        # Front-month fallback — recalculate days with 10-day guard
+                        expiry2 = _cme_jpy_target_expiry(min_days=10)
+                        days_to_expiry = max((expiry2 - _today()).days, 1)
+                    break
+            except Exception:
+                continue
+
         if fwd_h.empty:
             return None
         jpy_futures = float(fwd_h.iloc[-1])
         if jpy_futures <= 0:
             return None
         usdjpy_fwd = 1.0 / jpy_futures
-        expiry = _cme_jpy_front_expiry()
-        days_to_expiry = max((expiry - _today()).days, 1)
         annualization = 365.0 / days_to_expiry
         fwd_premium_pct = (usdjpy_fwd / usdjpy_spot - 1.0) * annualization * 100
         us3m = get_fred_value("DTB3", lookback_days=10)
@@ -1051,7 +1072,7 @@ def get_cip_proxy_bps() -> Optional[float]:
         ir_diff = us3m - jp3m
         return (fwd_premium_pct - ir_diff) * 100
     except Exception as exc:
-        _log_fetch_error("Yahoo:CIP_proxy(6J=F)", exc)
+        _log_fetch_error("Yahoo:CIP_proxy", exc)
         return None
 
 
