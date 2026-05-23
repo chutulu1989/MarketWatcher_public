@@ -35,7 +35,8 @@ def inject_css() -> None:
 
 html, body, .stApp {{ background:{OB['bg_app']} !important; }}
 
-.main .block-container {{
+.main .block-container,
+[data-testid="stMainBlockContainer"] {{
   background:{OB['bg_app']} !important;
   color:{OB['text']} !important;
   font-family:'Roboto Mono',monospace;
